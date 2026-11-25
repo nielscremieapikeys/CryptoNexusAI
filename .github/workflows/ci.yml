@@ -31,16 +31,17 @@ jobs:
       - name: Run secret scan (strengere patronen)
         run: |
           set -euo pipefail
-          # Verboden bestandsnamen
+          # Verboden bestandsnamen (uitsluiten van .git, docs, CI-config en scan-config)
           if find . -type f \( -name '.env' -o -name '.env.*' -o -name 'secrets.yaml' -o -name 'credentials.json' -o -name '*.pem' -o -name 'id_rsa' \) \
-               ! -path './.git/*' ! -path './docs/*' | grep -q .; then
+               ! -path './.git/*' ! -path './docs/*' ! -path './.github/*' ! -name 'secrets.scan' | grep -q .; then
             echo "::error::Verboden geheime bestandsnamen gevonden"
-            find . -type f \( -name '.env' -o -name '.env.*' -o -name 'secrets.yaml' -o -name 'credentials.json' -o -name '*.pem' -o -name 'id_rsa' \) ! -path './.git/*'
+            find . -type f \( -name '.env' -o -name '.env.*' -o -name 'secrets.yaml' -o -name 'credentials.json' -o -name '*.pem' -o -name 'id_rsa' \) ! -path './.git/*' ! -path './docs/*' ! -path './.github/*'
             exit 1
           fi
-          # Patroonscan op broncode (niet perfect, maar sterker dan de vorige)
+          # Patroonscan op broncode (uitsluiten van CI-workflow en scan-config om zelfdetectie te voorkomen)
           if grep -rInE --include='*.py' --include='*.yaml' --include='*.yml' --include='*.toml' --include='*.env' \
-               -e '(api[_-]?key|apikey|secret[_-]?key|access[_-]?token|private[_-]?key|password)\s*[:=]\s*["'\''][^"'\'']{8,}' \
+               --exclude='ci.yml' --exclude='secrets.scan' \
+               -e '(api[_-]?key|apikey|secret[_-]?key|access[_-]?token|private[_-]?key|password)\s*[:=]\s*["'"'"'][^"'"'"']{8,}' \
                -e '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' \
                . ; then
             echo "::error::Mogelijke secrets of private keys in bronbestanden"

@@ -1,7 +1,7 @@
 # Dockerfile voor CryptoNexusAI (fase 0 skeleton)
 # Alleen voor lokale ontwikkeling en testomgeving.
 # Geen wallet-software, geen echte exchange-koppelingen, geen mining.
-# Bedoeld om offline / met netwerkbeperkingen te draaien (papertrading only).
+# Papertrading only met fictief geld.
 
 FROM python:3.12-slim
 
@@ -13,12 +13,16 @@ ENV PYTHONUNBUFFERED=1
 ENV CRYPTONEXUSAI_MODE=paper
 ENV CRYPTONEXUSAI_REAL_TRADING=disabled
 
+# Installeer pakketbeheerder
 RUN python -m pip install --no-cache-dir --upgrade pip uv
 
-COPY pyproject.toml uv.lock ./
-# Installeer inclusief de dev-groep zodat pytest beschikbaar is voor de standaard CMD.
+# Kopieer dependency-bestanden eerst voor cachable dependency-installatie
+COPY pyproject.toml uv.lock README.md ./
+
+# Installeer dependencies (inclusief dev-groep voor pytest) --frozen gebruikt uv.lock
 RUN uv sync --frozen --group dev
 
+# Kopieer broncode en tests
 COPY backend ./backend
 COPY config ./config
 COPY tests ./tests

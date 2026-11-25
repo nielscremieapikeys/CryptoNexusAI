@@ -1,19 +1,21 @@
 # Bekende problemen en open vragen
 
-## Opgelost in grok/phase-0-review
-- CI installeerde ontwikkelafhankelijkheden mogelijk fout (optional-dependencies vs dependency-groups) — opgelost.
-- Geheimenscan was te zwak — aangescherpt.
-- `assert True` en gedeelde kill-switch-config in tests — opgelost (geïsoleerd).
-- Dockerfile installeerde geen pytest — opgelost.
-- Ontbrekende datalicentiedocumentatie — `docs/DATA_LICENSES.md` toegevoegd (verificatie van terms nog open).
+## Fase 0 validatie — resterende punten
+- **GitHub push geblokkeerd**: GitHub-account geschorst (403). Commit `d999013` (kilo/phase-0) en validatiewijzigingen staan alleen lokaal op `kilo/phase-0-validation`. Push vereist accountherstel.
+- **Python 3.12 niet lokaal beschikbaar**: ontwikkelmachine heeft Python 3.14.6; masterplan specificeert 3.12+. Dockerfile en pyproject.toml richten zich op 3.12+, maar lokale tests draaien op 3.14.6. `test_python_version_compatibility_warning` is overgeslagen.
+- **SSD-ruimte**: 88 GB vrije ruimte; masterplan adviseert ≥ 200 GB voor latere Parquet-data (fase 1+).
+- **Docker / WSL2 / Ollama**: niet geïnstalleerd op de gebruikersmachine. Dockerfile bestaat maar kan niet lokaal worden gebouwd.
+- **CI nog niet uitgevoerd op GitHub Actions**: workflow is aangepast maar de autoritatieve run gebeurt pas na push (geblokkeerd door account schorsing).
+- **Netwerk-isolatie**: conftest.py blokkeert `socket.connect` voor offline tests, maar geen OS-niveau netwerkblokkade (bijv. container `--network none`) is afgedwongen lokaal.
 
-## Nog open
+## Overige bekende problemen
 - API-beschikbaarheid, actuele prijzen, voorwaarden en licenties uit de Claude-audit zijn **niet** onafhankelijk gecontroleerd (zie DATA_LICENSES.md).
 - Cloudmodelkeuze niet bevestigd (standaard lokaal).
-- Hardware: 88 GB vrije SSD; masterplan adviseert ≥ 200 GB voor latere Parquet-data.
-- Python 3.14 op de ontwikkelmachine van de gebruiker vs. aanbevolen 3.12-lijn; compatibiliteit met toekomstige backtest-libs onbekend.
-- Docker / WSL2 / Ollama niet geïnstalleerd op de gebruikersmachine (niet verplicht voor fase 0).
-- CI-workflow is aangepast maar de autoritatieve run gebeurt pas na push (deze branch).
-- Geen netwerk-isolatie op OS-niveau in tests (alleen marker `offline` + geen netwerkcalls in de huidige tests). Echte netwerkblokkade (bijv. `pytest` met network-disabled of container `--network none`) is nog niet afgedwongen.
 - Nog geen implementatie of integratietests voor databronnen, ledger, backtests of agents.
 - Beslissingslog-sjabloon aanwezig; concrete beslissingen blijven in DECISIONS.md.
+
+## Projectgrenzen (ongewijzigd)
+- Uitsluitend crypto-onderzoek, backtesting en papertrading met fictief geld.
+- Geen echte orders, exchange-accountkoppelingen, walletverbindingen, mining, transactiesignering of betaalfuncties.
+- Geen betaalde diensten zonder expliciete toestemming.
+- Geen secrets in Git, logs of prompts.
