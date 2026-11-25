@@ -1,7 +1,8 @@
 """Lokale gegevensopslag (SQLite) voor historische OHLCV-data en metadata.
 
-Alle tijdstempels worden opgeslagen als UTC. De database gebruikt WAL-mode
-voor betere gelijktijdigheid. Geen externe dependencies beyond sqlite3 (built-in).
+Alle tijdstempels worden opgeslagen als UTC. WAL-mode voor betere gelijktijdigheid.
+Volume mag NULL zijn wanneer de bron geen volume levert.
+Onvoltooide candles worden bijgewerkt via UPSERT (niet permanent genegeerd).
 """
 
 from __future__ import annotations
@@ -26,11 +27,16 @@ from .exceptions import StorageError
 class Store:
     """SQLite-gebaseerde opslag voor OHLCV-data en datakwaliteitsmetadata."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
-    def __init__(self, db_path: str | Path = "data/cryptonexusai.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "data/cryptonexusai.db",
+        max_db_size_mb: float = 80.0,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_db_size_mb = max_db_size_mb
         self._conn: sqlite3.Connection | None = None
 
     def _connect(self) -> sqlite3.Connection:
@@ -61,9 +67,11 @@ class Store:
                 high TEXT NOT NULL,
                 low TEXT NOT NULL,
                 close TEXT NOT NULL,
-                volume TEXT NOT NULL,
+                volume TEXT,
                 close_time INTEGER NOT NULL,
                 source TEXT NOT NULL,
+                quote_currency TEXT NOT NULL DEFAULT 'USDT',
+                is_complete INTEGER NOT NULL DEFAULT 1,
                 ingested_at TEXT NOT NULL,
                 UNIQUE(symbol, interval, open_time, source)
             );
@@ -109,18 +117,21 @@ class Store:
             );
             """
         )
+        # Migratie: voeg kolommen toe als schema ouder is
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall()}
+        if "quote_currency" not in cols:
+            conn.execute("ALTER TABLE ohlcv ADD COLUMN quote_currency TEXT NOT NULL DEFAULT 'USDT'")
+        if "is_complete" not in cols:
+            conn.execute("ALTER TABLE ohlcv ADD COLUMN is_complete INTEGER NOT NULL DEFAULT 1")
         conn.commit()
-        # Registreer schema-versie indien nog niet aanwezig
+
         row = conn.execute(
             "SELECT version FROM schema_meta WHERE version = ?", (self.SCHEMA_VERSION,)
         ).fetchone()
         if row is None:
             conn.execute(
-                "INSERT INTO schema_meta (version, applied_at) VALUES (?, ?)",
-                (
-                    self.SCHEMA_VERSION,
-                    datetime.now(timezone.utc).isoformat(),
-                ),
+                "INSERT OR REPLACE INTO schema_meta (version, applied_at) VALUES (?, ?)",
+                (self.SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
             )
             conn.commit()
 
@@ -141,49 +152,71 @@ class Store:
     def _epoch_ms_to_utc(self, ms: int) -> datetime:
         return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
 
-    def insert_ohlcv(self, candles: list[OHLCV]) -> int:
-        """Voegt een lijst van OHLCV-candles toe. Dubbele worden genegeerd.
+    def _enforce_storage_limit(self) -> None:
+        """Blokkeert inserts wanneer de database de limiet overschrijdt."""
+        if not self.db_path.exists():
+            return
+        size_mb = self.db_path.stat().st_size / (1024 * 1024)
+        if size_mb > self.max_db_size_mb:
+            raise StorageError(
+                f"Opslaglimiet overschreden: {size_mb:.2f} MB > {self.max_db_size_mb} MB",
+                operation="enforce_storage_limit",
+            )
 
-        Retourneert het aantal daadwerkelijk nieuwe rijen.
+    def insert_ohlcv(self, candles: list[OHLCV]) -> int:
+        """Voegt OHLCV-candles toe of werkt onvoltooide candles bij (UPSERT).
+
+        Retourneert het aantal nieuwe of bijgewerkte rijen.
         """
+        self._enforce_storage_limit()
         conn = self._connect()
-        inserted = 0
+        affected = 0
         try:
             for candle in candles:
-                try:
-                    cursor = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO ohlcv
-                        (symbol, interval, open_time, open, high, low, close, volume,
-                         close_time, source, ingested_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            candle.symbol,
-                            candle.interval.value,
-                            self._utc_to_epoch_ms(candle.open_time),
-                            str(candle.open),
-                            str(candle.high),
-                            str(candle.low),
-                            str(candle.close),
-                            str(candle.volume),
-                            self._utc_to_epoch_ms(candle.close_time),
-                            candle.source.value,
-                            candle.ingested_at.isoformat(),
-                        ),
-                    )
-                    if cursor.rowcount > 0:
-                        inserted += 1
-                except sqlite3.IntegrityError:
-                    # Dubbele (UNIQUE constraint) — negeer stilzwijgend
-                    continue
+                vol = str(candle.volume) if candle.volume is not None else None
+                cursor = conn.execute(
+                    """
+                    INSERT INTO ohlcv
+                    (symbol, interval, open_time, open, high, low, close, volume,
+                     close_time, source, quote_currency, is_complete, ingested_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(symbol, interval, open_time, source) DO UPDATE SET
+                        open = excluded.open,
+                        high = excluded.high,
+                        low = excluded.low,
+                        close = excluded.close,
+                        volume = excluded.volume,
+                        close_time = excluded.close_time,
+                        quote_currency = excluded.quote_currency,
+                        is_complete = excluded.is_complete,
+                        ingested_at = excluded.ingested_at
+                    WHERE ohlcv.is_complete = 0 OR excluded.is_complete = 1
+                    """,
+                    (
+                        candle.symbol,
+                        candle.interval.value,
+                        self._utc_to_epoch_ms(candle.open_time),
+                        str(candle.open),
+                        str(candle.high),
+                        str(candle.low),
+                        str(candle.close),
+                        vol,
+                        self._utc_to_epoch_ms(candle.close_time),
+                        candle.source.value,
+                        candle.quote_currency,
+                        1 if candle.is_complete else 0,
+                        candle.ingested_at.isoformat(),
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    affected += 1
             conn.commit()
         except sqlite3.Error as exc:
             conn.rollback()
             raise StorageError(
                 f"Fout bij insertie van OHLCV-data: {exc}", operation="insert_ohlcv"
             ) from exc
-        return inserted
+        return affected
 
     def get_ohlcv(
         self,
@@ -194,11 +227,10 @@ class Store:
         end_time: datetime | None = None,
         limit: int | None = None,
     ) -> list[OHLCV]:
-        """Haalt opgeslagen OHLCV-candles op."""
         conn = self._connect()
         query = (
             "SELECT symbol, interval, open_time, open, high, low, close, volume, "
-            "close_time, source, ingested_at FROM ohlcv "
+            "close_time, source, quote_currency, is_complete, ingested_at FROM ohlcv "
             "WHERE symbol = ? AND interval = ? AND source = ?"
         )
         params: list[Any] = [symbol, interval.value, source.value]
@@ -220,27 +252,31 @@ class Store:
                 f"Fout bij ophalen van OHLCV-data: {exc}", operation="get_ohlcv"
             ) from exc
 
-        return [
-            OHLCV(
-                symbol=row["symbol"],
-                interval=Interval(row["interval"]),
-                open_time=self._epoch_ms_to_utc(row["open_time"]),
-                open=Decimal(row["open"]),
-                high=Decimal(row["high"]),
-                low=Decimal(row["low"]),
-                close=Decimal(row["close"]),
-                volume=Decimal(row["volume"]),
-                close_time=self._epoch_ms_to_utc(row["close_time"]),
-                source=DataSource(row["source"]),
-                ingested_at=datetime.fromisoformat(row["ingested_at"]),
+        result: list[OHLCV] = []
+        for row in rows:
+            vol_raw = row["volume"]
+            result.append(
+                OHLCV(
+                    symbol=row["symbol"],
+                    interval=Interval(row["interval"]),
+                    open_time=self._epoch_ms_to_utc(row["open_time"]),
+                    open=Decimal(row["open"]),
+                    high=Decimal(row["high"]),
+                    low=Decimal(row["low"]),
+                    close=Decimal(row["close"]),
+                    volume=Decimal(vol_raw) if vol_raw is not None else None,
+                    close_time=self._epoch_ms_to_utc(row["close_time"]),
+                    source=DataSource(row["source"]),
+                    quote_currency=row["quote_currency"] or "USDT",
+                    is_complete=bool(row["is_complete"]),
+                    ingested_at=datetime.fromisoformat(row["ingested_at"]),
+                )
             )
-            for row in rows
-        ]
+        return result
 
     def get_latest_open_time(
         self, symbol: str, interval: Interval, source: DataSource
     ) -> datetime | None:
-        """Retourneert het laatste bekende open_time voor een symbool/interval/bron."""
         conn = self._connect()
         try:
             row = conn.execute(
@@ -261,7 +297,6 @@ class Store:
         return self._epoch_ms_to_utc(row["open_time"])
 
     def record_freshness(self, check: FreshnessCheck) -> None:
-        """Slaat een dataversheidscontrole op."""
         conn = self._connect()
         try:
             conn.execute(
@@ -295,7 +330,6 @@ class Store:
             ) from exc
 
     def record_quality_report(self, report: DataQualityReport) -> None:
-        """Slaat een datakwaliteitsrapport op."""
         conn = self._connect()
         try:
             conn.execute(
@@ -328,31 +362,15 @@ class Store:
             ) from exc
 
     def get_stats(self) -> StoreStats:
-        """Retourneert opslagstatistieken."""
         conn = self._connect()
         try:
-            total_rows = conn.execute(
-                "SELECT COUNT(*) FROM ohlcv"
-            ).fetchone()[0]
+            total_rows = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
             size_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
-            oldest = conn.execute(
-                "SELECT MIN(open_time) FROM ohlcv"
-            ).fetchone()[0]
-            newest = conn.execute(
-                "SELECT MAX(open_time) FROM ohlcv"
-            ).fetchone()[0]
-            symbols = [
-                r[0]
-                for r in conn.execute("SELECT DISTINCT symbol FROM ohlcv ORDER BY symbol")
-            ]
-            intervals = [
-                r[0]
-                for r in conn.execute("SELECT DISTINCT interval FROM ohlcv ORDER BY interval")
-            ]
-            sources = [
-                r[0]
-                for r in conn.execute("SELECT DISTINCT source FROM ohlcv ORDER BY source")
-            ]
+            oldest = conn.execute("SELECT MIN(open_time) FROM ohlcv").fetchone()[0]
+            newest = conn.execute("SELECT MAX(open_time) FROM ohlcv").fetchone()[0]
+            symbols = [r[0] for r in conn.execute("SELECT DISTINCT symbol FROM ohlcv ORDER BY symbol")]
+            intervals = [r[0] for r in conn.execute("SELECT DISTINCT interval FROM ohlcv ORDER BY interval")]
+            sources = [r[0] for r in conn.execute("SELECT DISTINCT source FROM ohlcv ORDER BY source")]
         except sqlite3.Error as exc:
             raise StorageError(
                 f"Fout bij ophalen van opslagstatistieken: {exc}", operation="get_stats"
@@ -361,12 +379,8 @@ class Store:
         return StoreStats(
             total_rows=total_rows,
             database_size_bytes=size_bytes,
-            oldest_timestamp=(
-                self._epoch_ms_to_utc(oldest) if oldest is not None else None
-            ),
-            newest_timestamp=(
-                self._epoch_ms_to_utc(newest) if newest is not None else None
-            ),
+            oldest_timestamp=self._epoch_ms_to_utc(oldest) if oldest is not None else None,
+            newest_timestamp=self._epoch_ms_to_utc(newest) if newest is not None else None,
             symbols=symbols,
             intervals=intervals,
             sources=sources,
@@ -379,7 +393,6 @@ class Store:
         status: str,
         notes: str | None = None,
     ) -> None:
-        """Werkt de bronstatus bij."""
         conn = self._connect()
         try:
             conn.execute(
@@ -409,13 +422,11 @@ class Store:
             ) from exc
 
     def get_database_size_mb(self) -> float:
-        """Retourneert de databasegrootte in megabytes."""
         if not self.db_path.exists():
             return 0.0
         return self.db_path.stat().st_size / (1024 * 1024)
 
     def get_row_count(self) -> int:
-        """Retourneert het totale aantal OHLCV-rijen."""
         conn = self._connect()
         try:
             return conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
