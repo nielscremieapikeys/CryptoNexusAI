@@ -1,27 +1,33 @@
-# README voor ontwikkelaars
-
 # CryptoNexusAI — Fase 0 (Fundament)
 
 ## Status
-Fase 0 actief: inspectie, veilige configuratie, testomgeving, documentatie.
+Fase 0 review: branch `grok/phase-0-review` bevat de fixes op de Kilo-implementatie.
+Niet mergen naar main zonder expliciete goedkeuring.
 
-## Vereisten (uit MASTERPLAN.md)
-- Python 3.12+ (geïnstalleerd: 3.14.6 — let op compatibiliteit met Freqtrade)
-- Git, Node.js (geïnstalleerd)
-- RAM ≥ 16 GB (geïnstalleerd: 16 GB)
-- SSD ≥ 200 GB vrij (huidig: 88 GB — aandachtspunt)
-- Docker, WSL2, Ollama: niet geïnstalleerd (niet verplicht voor fase 0)
+## Vereisten
+- Python 3.12+ (CI test 3.12 en 3.13)
+- uv (aanbevolen)
+- Git
 
-## Scope (vastgelegd in DECISIONS.md)
-- Enkel onderzoek, backtesting en papertrading met fictief geld.
+## Scope
+- Enkel onderzoek, backtesting en papertrading met **fictief geld**.
 - Geen echte orders, walletkoppelingen, mining, transactiesignering of betaalfuncties.
 - Geen betaalde diensten zonder expliciete toestemming.
 
-## Testen uitvoeren
+## Lokaal ontwikkelen
 ```bash
-python -m pytest
+uv sync --group dev
+uv run pytest -m offline
 ```
 
 ## Branches
 - `main`: stabiele basis
-- `kilo/phase-0`: fase-0-ontwikkeling (niet mergen zonder toestemming)
+- `kilo/phase-0`: oorspronkelijke fase-0-implementatie
+- `grok/phase-0-review`: review + fixes (huidige werkbranch)
+
+## Belangrijke documenten
+- docs/MASTERPLAN.md
+- docs/AI_INSTRUCTIONS.md
+- docs/DATA_LICENSES.md
+- docs/PROGRESS.md
+- docs/KNOWN_ISSUES.md
