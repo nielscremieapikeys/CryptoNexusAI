@@ -1,23 +1,21 @@
 # Bekende problemen en open vragen
 
-## Fase 1 — resterende punten
-- **GitHub push geblokkeerd**: GitHub-account geschorst (403). Alle commits staan alleen lokaal op `kilo/phase-1-data`. Push vereist accountherstel.
-- **Python 3.14 vs 3.12**: ontwikkelmachine heeft Python 3.14.6; masterplan specificeert 3.12+. `test_python_version_compatibility_warning` is overgeslagen. Freqtrade-compatibiliteit met 3.14 nog onbekend — test vereist vóór fase 2.
-- **SSD-ruimte**: 88 GB vrije ruimte; masterplan adviseert ≥ 200 GB voor latere Parquet-data (fase 1+). Database-limiet ingesteld op 80 MB.
-- **Docker / WSL2 / Ollama**: niet geïnstalleerd op de gebruikersmachine. Dockerfile bestaat maar kan niet lokaal worden gebouwd.
-- **CI nog niet uitgevoerd op GitHub Actions**: workflow is aangepast maar de autoritatieve run gebeurt pas na push (geblokkeerd door account schorsing).
-- **CoinGecko gratis tier**: geen volumedata (volume = 0), gebruikt alleen als kruiscontrole, niet als primaire bron.
-- **Geen DuckDB/Parquet**: pyarrow en duckdb niet geïnstalleerd (geen grote packages zonder toestemming). SQLite gebruikt als opslagbackend in plaats van DuckDB/Parquet zoals in masterplan voorgesteld.
-- **Databronverificatie**: Binance en CoinGecko voorwaarden niet onafhankelijk gedownload en gearchiveerd (zie DATA_LICENSES.md).
+## Fase 1 — open na Grok review
+- **Gateway CoinGecko**: granularity is auto (30m/4h/4d afhankelijk van `days`); code koppelt nog een caller-Interval en zet close_time artificieel. Symbol wordt nog als `*USDT` gelabeld in gateway (model ondersteunt nu `quote_currency`/`BTC-USD`).
+- **Incremental updates**: gebruiken geen `startTime` op Binance; bij gaps > limit-candles ontbreekt historie.
+- **Scheduler**: geen periodieke update-job.
+- **Rate-limiter**: `acquire` wacht niet op `Retry-After`; request wordt vóór response geteld.
+- **YAML-config** (`config/data_sources.yaml`) wordt niet geladen door de gateway.
+- **Kill-switch**: nog niet gecontroleerd in `fetch_and_store` / `update_incremental`.
+- **Freshness**: API-responstijd / data-lag vs candle-leeftijd nog niet volledig gescheiden gemeten.
 
-## Overige bekende problemen
-- API-beschikbaarheid, actuele prijzen, voorwaarden en licenties uit de Claude-audit zijn **niet** volledig onafhankelijk gecontroleerd (live API-connectie wel getest).
-- Cloudmodelkeuze niet bevestigd (standaard lokaal).
-- Nog geen implementatie of integratietests voor ledger, backtests of agents.
-- Beslissingslog-sjabloon aanwezig; concrete beslissingen blijven in DECISIONS.md.
+## Opgelost in grok/phase-1-review (store/models/validator)
+- Volume=0 als proxy voor “geen volume” → nu `None`.
+- Onvoltooide candles permanent genegeerd → UPSERT.
+- Opslaglimiet alleen gerapporteerd → wordt afgedwongen bij insert.
+- Zwakke OHLCV-sanity → versterkte validatie.
 
-## Projectgrenzen (ongewijzigd)
-- Uitsluitend crypto-onderzoek, backtesting en papertrading met fictief geld.
-- Geen echte orders, exchange-accountkoppelingen, walletverbindingen, mining, transactiesignering of betaalfuncties.
-- Geen betaalde diensten zonder expliciete toestemming.
-- Geen secrets in Git, logs of prompts.
+## Algemeen
+- Cloud-LLM keuze open; standaard lokaal.
+- Hardware SSD-ruimte aandachtspunt (88 GB).
+- Externe claims uit Claude-audit niet allemaal herverifieerd.
