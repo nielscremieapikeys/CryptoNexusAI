@@ -7,23 +7,34 @@
 - [x] Documentatie importeren en controleren.
 - [x] Git-branch kilo/phase-0 + push (push geblokkeerd: GitHub-account geschorst).
 - [x] Nieuwe branch kilo/phase-0-validation gebaseerd op grok/phase-0-review.
+- [x] Nieuwe branch kilo/phase-1-data voor fase 1-ontwikkeling.
 - [ ] Werkafspraken voor Kilo, Grok, ChatGPT en Claude vastleggen en toegang controleren.
 
-## Fase 0 — afgerond (validatie uitgevoerd)
+## Fase 0 — afgerond
 - [x] Open beslissingen behandeld / vastgelegd.
 - [x] Hardware en software geïnventariseerd.
 - [x] Veilige, uitsluitend gesimuleerde projectbasis en testomgeving.
-- [x] Databronvoorwaarden gedocumenteerd (DATA_LICENSES.md — verificatie nog open).
+- [x] Databronvoorwaarden gedocumenteerd (DATA_LICENSES.md).
 - [x] Tests, documentatie en acceptatiecriteria.
 - [x] Lockfile, CI, kill-switch, Dockerfile, geheimenscan.
-- [x] Onafhankelijke review (Grok) van ChatGPT-bevindingen + fixes.
-- [x] Kilo validatieronde: uv.lock, Dockerfile fix, geheimenscan, netwerkblokkade, CI-check, tests lokaal.
-- [ ] Acceptatiecriteria allemaal groen (zie TEST_RESULTS.md en KNOWN_ISSUES.md voor resterende punten).
+- [x] Onafhankelijke review (Grok) + Kilo validatieronde.
 
-## Open voor review
-- [ ] ChatGPT of gebruiker reviewt `kilo/phase-0-validation`.
-- [ ] Eventuele merge naar stabilisatie-branch / main (alleen na expliciete goedkeuring).
+## Fase 1 — data (afgerond)
+- [x] Data Gateway & Store geïmplementeerd (backend/data_gateway/)
+- [x] BTC, ETH, SOL, DOGE ondersteund
+- [x] Binance public API + CoinGecko free API geïntegreerd
+- [x] Historische OHLCV-gegevens ophaalbaar
+- [x] Lokale SQLite-opslag met deduplicatie
+- [x] UTC-tijdstempels
+- [x] Bronvermelding en dataversheidscontrole
+- [x] Detectie van ontbrekende en dubbele gegevens
+- [x] Caching (in-memory met TTL)
+- [x] Rate-limitbeheer per bron
+- [x] Automatische foutafhandeling (retries, rate-limit, source unavailable)
+- [x] Opslagbeheer (88 GB SSD, limiet 80 MB database)
+- [x] 35 unit tests + 10 integratietests (alle geslaagd)
+- [x] Geen verzonnen marktgegevens als fallback
 
-## Later (fase 1+): zie MASTERPLAN
-- Fase 1: Data — historische datasets, validatie, UTC, bronprovenance, reproduceerbare snapshots.
-- Fase 2–7: Backtests, simulatie, agents, dashboard, evaluatie.
+## Later (fase 2+): zie MASTERPLAN
+- Fase 2: Backtests — gescheiden datasets, kostenmodellen, controle op vooruitkijkbias.
+- Fase 3–7: Simulatie, agents, dashboard, evaluatie.

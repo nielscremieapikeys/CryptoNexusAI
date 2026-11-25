@@ -1,0 +1,589 @@
+"""Data Gateway & Store — hoofdinstantie voor fase 1.
+
+Orchestreert: fetch van openbare bronnen → validatie → lokale opslag.
+Alle communicatie is alleen-lezen. Geen echte orders, geen wallet-toegang,
+geen verzonnen marktgegevens als fallback.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import httpx
+
+from .models import (
+    DataSource,
+    Interval,
+    Asset,
+    OHLCV,
+    FreshnessCheck,
+    DataQualityReport,
+    StoreStats,
+    RateLimitInfo,
+    GatewayError,
+    SourceUnavailableError,
+    RateLimitExceededError,
+    InvalidDataError,
+    StorageError,
+)
+from .exceptions import GatewayError as BaseGatewayError
+from .rate_limiter import RateLimiter
+from .store import Store
+from .validator import validate_candles, check_freshness
+from .cache import Cache
+
+
+# Binance API: publieke klines endpoint, geen API-sleutel vereist
+BINANCE_BASE_URL = "https://api.binance.com/api/v3"
+# CoinGecko API: gratis tier, geen API-sleutel vereist voor basis endpoints
+COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3"
+
+# Map van Binance interval-strings
+BINANCE_INTERVALS = {
+    Interval.ONE_MINUTE: "1m",
+    Interval.FIVE_MINUTES: "5m",
+    Interval.FIFTEEN_MINUTES: "15m",
+    Interval.ONE_HOUR: "1h",
+    Interval.FOUR_HOURS: "4h",
+    Interval.ONE_DAY: "1d",
+}
+
+# Map van asset naar CoinGecko id
+COINGECKO_IDS = {
+    Asset.BTC: "bitcoin",
+    Asset.ETH: "ethereum",
+    Asset.SOL: "solana",
+    Asset.DOGE: "dogecoin",
+}
+
+# Standaard assetten en intervallen voor fase 1
+DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"]
+DEFAULT_INTERVALS = [Interval.ONE_HOUR, Interval.ONE_DAY]
+
+# Max leeftijd (seconden) voor "verse" data per interval
+FRESHNESS_MAX_AGE = {
+    Interval.ONE_MINUTE: 120,      # 2 minuten
+    Interval.FIVE_MINUTES: 300,    # 5 minuten
+    Interval.FIFTEEN_MINUTES: 900, # 15 minuten
+    Interval.ONE_HOUR: 3600,       # 1 uur
+    Interval.FOUR_HOURS: 14400,    # 4 uur
+    Interval.ONE_DAY: 86400,       # 1 dag
+}
+
+
+class DataGateway:
+    """Hoofdingang voor datatoegang: fetch, valideer, bewaar, raadpleeg."""
+
+    def __init__(
+        self,
+        store: Store | None = None,
+        rate_limiter: RateLimiter | None = None,
+        cache: Cache | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 3,
+        retry_backoff_seconds: float = 2.0,
+    ) -> None:
+        self.store = store or Store()
+        self.rate_limiter = rate_limiter or RateLimiter()
+        self.cache = cache or Cache(default_ttl_seconds=60)
+        self.timeout = timeout_seconds
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff_seconds
+        self._client: httpx.AsyncClient | None = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self.timeout)
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+        self.store.close()
+
+    async def __aenter__(self) -> "DataGateway":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self.close()
+
+    # ------------------------------------------------------------------
+    # Binance fetch
+    # ------------------------------------------------------------------
+    async def _fetch_binance_klines(
+        self,
+        symbol: str,
+        interval: Interval,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 1000,
+    ) -> list[OHLCV]:
+        """Haalt OHLCV-klines op van Binance public API."""
+        self.rate_limiter.acquire(DataSource.BINANCE_PUBLIC, weight=1)
+
+        client = await self._get_client()
+        params: dict[str, Any] = {
+            "symbol": symbol,
+            "interval": BINANCE_INTERVALS[interval],
+            "limit": min(limit, 1000),
+        }
+        if start_time is not None:
+            params["startTime"] = int(start_time.timestamp() * 1000)
+        if end_time is not None:
+            params["endTime"] = int(end_time.timestamp() * 1000)
+
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                r = await client.get(f"{BINANCE_BASE_URL}/klines", params=params)
+                # Rate-limit weight uit header lezen
+                weight_header = r.headers.get("x-mbx-used-weight")
+                if weight_header:
+                    try:
+                        self.rate_limiter.record_response_weight(
+                            DataSource.BINANCE_PUBLIC, int(weight_header)
+                        )
+                    except ValueError:
+                        pass
+
+                if r.status_code == 429:
+                    retry_after = int(r.headers.get("Retry-After", "60"))
+                    self.rate_limiter.set_retry_after(
+                        DataSource.BINANCE_PUBLIC, retry_after
+                    )
+                    raise RateLimitExceededError(
+                        source=DataSource.BINANCE_PUBLIC.value,
+                        retry_after_seconds=retry_after,
+                    )
+                r.raise_for_status()
+                raw = r.json()
+
+                candles: list[OHLCV] = []
+                for entry in raw:
+                    if len(entry) < 11:
+                        raise InvalidDataError(
+                            f"Onvolledige Binance-kline voor {symbol}",
+                            source=DataSource.BINANCE_PUBLIC.value,
+                        )
+                    try:
+                        candles.append(
+                            OHLCV(
+                                symbol=symbol,
+                                interval=interval,
+                                open_time=datetime.fromtimestamp(
+                                    entry[0] / 1000.0, tz=timezone.utc
+                                ),
+                                open=Decimal(str(entry[1])),
+                                high=Decimal(str(entry[2])),
+                                low=Decimal(str(entry[3])),
+                                close=Decimal(str(entry[4])),
+                                volume=Decimal(str(entry[5])),
+                                close_time=datetime.fromtimestamp(
+                                    entry[6] / 1000.0, tz=timezone.utc
+                                ),
+                                source=DataSource.BINANCE_PUBLIC,
+                            )
+                        )
+                    except (ValueError, IndexError) as exc:
+                        raise InvalidDataError(
+                            f"Kan Binance-kline niet parsen voor {symbol}: {exc}",
+                            source=DataSource.BINANCE_PUBLIC.value,
+                        ) from exc
+
+                return candles
+
+            except RateLimitExceededError:
+                raise
+            except (httpx.HTTPError, httpx.RequestError) as exc:
+                last_error = exc
+                await asyncio.sleep(self.retry_backoff * (attempt + 1))
+            except InvalidDataError:
+                raise
+
+        raise SourceUnavailableError(
+            source=DataSource.BINANCE_PUBLIC.value,
+            detail=f"Binance API onbereikbaar na {self.max_retries} pogingen: {last_error}",
+        )
+
+    # ------------------------------------------------------------------
+    # CoinGecko fetch
+    # ------------------------------------------------------------------
+    async def _fetch_coingecko_ohlc(
+        self,
+        asset: Asset,
+        interval: Interval,
+        days: int = 1,
+    ) -> list[OHLCV]:
+        """Haalt OHLC-data op van CoinGecko (alleen OHLC, geen volume).
+
+        CoinGecko biedt geen echte OHLCV met volume via het gratis endpoint;
+        volume wordt op 0 gezet met een waarschuwing. Dit wordt gebruikt
+        alleen als kruiscontrole, niet als primaire bron.
+        """
+        self.rate_limiter.acquire(DataSource.COINGECKO_FREE, weight=1)
+
+        client = await self._get_client()
+        coin_id = COINGECKO_IDS[asset]
+        # CoinGecko ohlc endpoint ondersteunt days=1, 7, 14, 30, 90, 180, 365
+        # interval wordt afgeleid uit days (1 dag = uurlijkse data)
+        params: dict[str, Any] = {"vs_currency": "usd", "days": days}
+
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                r = await client.get(
+                    f"{COINGECKO_BASE_URL}/coins/{coin_id}/ohlc", params=params
+                )
+                if r.status_code == 429:
+                    retry_after = int(r.headers.get("Retry-After", "60"))
+                    self.rate_limiter.set_retry_after(
+                        DataSource.COINGECKO_FREE, retry_after
+                    )
+                    raise RateLimitExceededError(
+                        source=DataSource.COINGECKO_FREE.value,
+                        retry_after_seconds=retry_after,
+                    )
+                r.raise_for_status()
+                raw = r.json()
+
+                candles: list[OHLCV] = []
+                # CoinGecko returns [timestamp, open, high, low, close]
+                for entry in raw:
+                    if len(entry) < 5:
+                        raise InvalidDataError(
+                            f"Onvolledige CoinGecko-OHLC voor {asset.value}",
+                            source=DataSource.COINGECKO_FREE.value,
+                        )
+                    try:
+                        ts = entry[0] / 1000.0
+                        open_time = datetime.fromtimestamp(ts, tz=timezone.utc)
+                        close_time = open_time + _interval_timedelta(interval)
+                        candles.append(
+                            OHLCV(
+                                symbol=f"{asset.value}USDT",
+                                interval=interval,
+                                open_time=open_time,
+                                open=Decimal(str(entry[1])),
+                                high=Decimal(str(entry[2])),
+                                low=Decimal(str(entry[3])),
+                                close=Decimal(str(entry[4])),
+                                volume=Decimal("0"),  # CoinGecko gratis: geen volume
+                                close_time=close_time,
+                                source=DataSource.COINGECKO_FREE,
+                            )
+                        )
+                    except (ValueError, IndexError) as exc:
+                        raise InvalidDataError(
+                            f"Kan CoinGecko-OHLC niet parsen voor {asset.value}: {exc}",
+                            source=DataSource.COINGECKO_FREE.value,
+                        ) from exc
+
+                return candles
+
+            except RateLimitExceededError:
+                raise
+            except (httpx.HTTPError, httpx.RequestError) as exc:
+                last_error = exc
+                await asyncio.sleep(self.retry_backoff * (attempt + 1))
+            except InvalidDataError:
+                raise
+
+        raise SourceUnavailableError(
+            source=DataSource.COINGECKO_FREE.value,
+            detail=f"CoinGecko API onbereikbaar na {self.max_retries} pogingen: {last_error}",
+        )
+
+    # ------------------------------------------------------------------
+    # Hoofd-API: fetch en bewaar
+    # ------------------------------------------------------------------
+    async def fetch_and_store(
+        self,
+        symbols: list[str] | None = None,
+        intervals: list[Interval] | None = None,
+        source: DataSource = DataSource.BINANCE_PUBLIC,
+        limit_per_request: int = 500,
+    ) -> dict[str, Any]:
+        """Haalt historische OHLCV-data op en bewaart deze lokaal.
+
+        Retourneert een samenvatting per symbool/interval met aantal nieuwe rijen
+        en kwaliteitsrapporten. Geen verzonnen data: bij fout wordt een
+        SourceUnavailableError opgeworpen.
+        """
+        symbols = symbols or DEFAULT_SYMBOLS
+        intervals = intervals or DEFAULT_INTERVALS
+
+        results: dict[str, Any] = {
+            "source": source.value,
+            "symbols": {},
+            "total_new_rows": 0,
+            "errors": [],
+        }
+
+        for symbol in symbols:
+            results["symbols"][symbol] = {}
+            for interval in intervals:
+                key = f"{symbol}:{interval.value}"
+                try:
+                    candles = await self._fetch_from_source(
+                        source, symbol, interval, limit=limit_per_request
+                    )
+                    if not candles:
+                        results["symbols"][symbol][interval.value] = {
+                            "new_rows": 0,
+                            "quality_score": 1.0,
+                            "message": "Geen data ontvangen",
+                        }
+                        continue
+
+                    # Valideren op kwaliteit
+                    report = validate_candles(candles, symbol, interval, source)
+                    self.store.record_quality_report(report)
+
+                    # Bewaar lokaal (dubbele worden genegeerd door UNIQUE constraint)
+                    new_rows = self.store.insert_ohlcv(candles)
+
+                    results["symbols"][symbol][interval.value] = {
+                        "new_rows": new_rows,
+                        "total_candles": report.total_candles,
+                        "duplicate_timestamps": report.duplicate_timestamps,
+                        "missing_intervals": len(report.missing_intervals),
+                        "out_of_order_timestamps": report.out_of_order_timestamps,
+                        "null_values": report.null_values,
+                        "quality_score": report.quality_score,
+                    }
+                    results["total_new_rows"] += new_rows
+
+                except RateLimitExceededError as exc:
+                    results["errors"].append(
+                        f"{key}: rate-limit exceeded (retry after {exc.retry_after_seconds}s)"
+                    )
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "rate_limit_exceeded",
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    }
+                except SourceUnavailableError as exc:
+                    results["errors"].append(f"{key}: {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "source_unavailable",
+                        "detail": exc.detail,
+                    }
+                except InvalidDataError as exc:
+                    results["errors"].append(f"{key}: invalid data - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "invalid_data",
+                        "detail": str(exc),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    results["errors"].append(f"{key}: onverwacht fout - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "unexpected",
+                        "detail": str(exc),
+                    }
+
+        return results
+
+    async def _fetch_from_source(
+        self,
+        source: DataSource,
+        symbol: str,
+        interval: Interval,
+        limit: int = 500,
+    ) -> list[OHLCV]:
+        """Haalt data op van de opgegeven bron, met cache-ondersteuning."""
+        cache_key = f"{source.value}:{symbol}:{interval.value}:{limit}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if source == DataSource.BINANCE_PUBLIC:
+            # Converteer symbool formaat: BTCUSDT blijft BTCUSDT
+            candles = await self._fetch_binance_klines(symbol, interval, limit=limit)
+        elif source == DataSource.COINGECKO_FREE:
+            # Converteer symbool naar asset: BTCUSDT -> BTC
+            asset_str = symbol[:-4] if symbol.endswith("USDT") else symbol
+            try:
+                asset = Asset(asset_str)
+            except ValueError:
+                raise InvalidDataError(
+                    f"Onbekend asset-symbool: {symbol}",
+                    source=DataSource.COINGECKO_FREE.value,
+                )
+            candles = await self._fetch_coingecko_ohlc(asset, interval, days=1)
+        else:
+            raise InvalidDataError(
+                f"Onondersteunde databron: {source.value}",
+                source=source.value,
+            )
+
+        self.cache.set(cache_key, candles, ttl_seconds=60)
+        return candles
+
+    # ------------------------------------------------------------------
+    # Incrementele update (alleen nieuwe candles sinds laatste opslag)
+    # ------------------------------------------------------------------
+    async def update_incremental(
+        self,
+        symbols: list[str] | None = None,
+        intervals: list[Interval] | None = None,
+        source: DataSource = DataSource.BINANCE_PUBLIC,
+    ) -> dict[str, Any]:
+        """Werkt data bij met alleen nieuwe candles sinds de laatste opslag.
+
+        Geschikt voor automatische koersupdates (bijv. via scheduler).
+        """
+        symbols = symbols or DEFAULT_SYMBOLS
+        intervals = intervals or DEFAULT_INTERVALS
+
+        results: dict[str, Any] = {
+            "source": source.value,
+            "mode": "incremental",
+            "symbols": {},
+            "total_new_rows": 0,
+            "errors": [],
+        }
+
+        for symbol in symbols:
+            results["symbols"][symbol] = {}
+            for interval in intervals:
+                key = f"{symbol}:{interval.value}"
+                try:
+                    latest = self.store.get_latest_open_time(symbol, interval, source)
+                    start_time = (
+                        latest + _interval_timedelta(interval) if latest else None
+                    )
+                    candles = await self._fetch_from_source(
+                        source, symbol, interval, limit=200
+                    )
+                    # Filter: alleen candles na de laatste bekende
+                    if start_time is not None:
+                        candles = [
+                            c for c in candles if c.open_time > latest  # type: ignore[operator]
+                        ]
+                    if not candles:
+                        results["symbols"][symbol][interval.value] = {
+                            "new_rows": 0,
+                            "message": "Geen nieuwe data",
+                        }
+                        continue
+
+                    report = validate_candles(candles, symbol, interval, source)
+                    self.store.record_quality_report(report)
+                    new_rows = self.store.insert_ohlcv(candles)
+
+                    results["symbols"][symbol][interval.value] = {
+                        "new_rows": new_rows,
+                        "quality_score": report.quality_score,
+                    }
+                    results["total_new_rows"] += new_rows
+
+                except RateLimitExceededError as exc:
+                    results["errors"].append(
+                        f"{key}: rate-limit exceeded (retry after {exc.retry_after_seconds}s)"
+                    )
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "rate_limit_exceeded",
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    }
+                except SourceUnavailableError as exc:
+                    results["errors"].append(f"{key}: {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "source_unavailable",
+                        "detail": exc.detail,
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    results["errors"].append(f"{key}: onverwacht fout - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "unexpected",
+                        "detail": str(exc),
+                    }
+
+        return results
+
+    # ------------------------------------------------------------------
+    # Freshness checks
+    # ------------------------------------------------------------------
+    async def check_all_freshness(
+        self,
+        symbols: list[str] | None = None,
+        intervals: list[Interval] | None = None,
+        source: DataSource = DataSource.BINANCE_PUBLIC,
+    ) -> list[FreshnessCheck]:
+        """Controleert dataversheid voor alle symbolen/intervallen."""
+        symbols = symbols or DEFAULT_SYMBOLS
+        intervals = intervals or DEFAULT_INTERVALS
+
+        checks: list[FreshnessCheck] = []
+        for symbol in symbols:
+            for interval in intervals:
+                latest = self.store.get_latest_open_time(symbol, interval, source)
+                max_age = FRESHNESS_MAX_AGE.get(interval, 3600)
+                check = check_freshness(latest, interval, source, symbol, max_age)
+                checks.append(check)
+                self.store.record_freshness(check)
+        return checks
+
+    # ------------------------------------------------------------------
+    # Opslag en statistieken
+    # ------------------------------------------------------------------
+    def get_stats(self) -> StoreStats:
+        return self.store.get_stats()
+
+    def get_database_size_mb(self) -> float:
+        return self.store.get_database_size_mb()
+
+    def get_row_count(self) -> int:
+        return self.store.get_row_count()
+
+    def get_ohlcv(
+        self,
+        symbol: str,
+        interval: Interval,
+        source: DataSource,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int | None = None,
+    ) -> list[OHLCV]:
+        return self.store.get_ohlcv(symbol, interval, source, start_time, end_time, limit)
+
+    def get_rate_limit_info(self) -> list[RateLimitInfo]:
+        return self.rate_limiter.all_info()
+
+    def check_storage_limits(self, max_db_size_mb: float = 80.0) -> dict[str, Any]:
+        """Controleert of de databasegrootte binnen de schijfruimte-limiet blijft.
+
+        Standaard limiet: 80 MB (ruimte over op de 88 GB SSD voor andere bestanden).
+        """
+        size_mb = self.get_database_size_mb()
+        row_count = self.get_row_count()
+        return {
+            "database_size_mb": round(size_mb, 2),
+            "row_count": row_count,
+            "max_db_size_mb": max_db_size_mb,
+            "within_limit": size_mb <= max_db_size_mb,
+            "warning": size_mb > max_db_size_mb * 0.8,
+        }
+
+
+def _interval_timedelta(interval: Interval) -> timedelta:
+    mapping = {
+        Interval.ONE_MINUTE: timedelta(minutes=1),
+        Interval.FIVE_MINUTES: timedelta(minutes=5),
+        Interval.FIFTEEN_MINUTES: timedelta(minutes=15),
+        Interval.ONE_HOUR: timedelta(hours=1),
+        Interval.FOUR_HOURS: timedelta(hours=4),
+        Interval.ONE_DAY: timedelta(days=1),
+    }
+    return mapping[interval]
+
+
+__all__ = [
+    "DataGateway",
+    "DEFAULT_SYMBOLS",
+    "DEFAULT_INTERVALS",
+    "BINANCE_BASE_URL",
+    "COINGECKO_BASE_URL",
+]

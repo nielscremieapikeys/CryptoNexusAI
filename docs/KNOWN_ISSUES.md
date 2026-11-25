@@ -1,17 +1,19 @@
 # Bekende problemen en open vragen
 
-## Fase 0 validatie — resterende punten
-- **GitHub push geblokkeerd**: GitHub-account geschorst (403). Commit `d999013` (kilo/phase-0) en validatiewijzigingen staan alleen lokaal op `kilo/phase-0-validation`. Push vereist accountherstel.
-- **Python 3.12 niet lokaal beschikbaar**: ontwikkelmachine heeft Python 3.14.6; masterplan specificeert 3.12+. Dockerfile en pyproject.toml richten zich op 3.12+, maar lokale tests draaien op 3.14.6. `test_python_version_compatibility_warning` is overgeslagen.
-- **SSD-ruimte**: 88 GB vrije ruimte; masterplan adviseert ≥ 200 GB voor latere Parquet-data (fase 1+).
+## Fase 1 — resterende punten
+- **GitHub push geblokkeerd**: GitHub-account geschorst (403). Alle commits staan alleen lokaal op `kilo/phase-1-data`. Push vereist accountherstel.
+- **Python 3.14 vs 3.12**: ontwikkelmachine heeft Python 3.14.6; masterplan specificeert 3.12+. `test_python_version_compatibility_warning` is overgeslagen. Freqtrade-compatibiliteit met 3.14 nog onbekend — test vereist vóór fase 2.
+- **SSD-ruimte**: 88 GB vrije ruimte; masterplan adviseert ≥ 200 GB voor latere Parquet-data (fase 1+). Database-limiet ingesteld op 80 MB.
 - **Docker / WSL2 / Ollama**: niet geïnstalleerd op de gebruikersmachine. Dockerfile bestaat maar kan niet lokaal worden gebouwd.
 - **CI nog niet uitgevoerd op GitHub Actions**: workflow is aangepast maar de autoritatieve run gebeurt pas na push (geblokkeerd door account schorsing).
-- **Netwerk-isolatie**: conftest.py blokkeert `socket.connect` voor offline tests, maar geen OS-niveau netwerkblokkade (bijv. container `--network none`) is afgedwongen lokaal.
+- **CoinGecko gratis tier**: geen volumedata (volume = 0), gebruikt alleen als kruiscontrole, niet als primaire bron.
+- **Geen DuckDB/Parquet**: pyarrow en duckdb niet geïnstalleerd (geen grote packages zonder toestemming). SQLite gebruikt als opslagbackend in plaats van DuckDB/Parquet zoals in masterplan voorgesteld.
+- **Databronverificatie**: Binance en CoinGecko voorwaarden niet onafhankelijk gedownload en gearchiveerd (zie DATA_LICENSES.md).
 
 ## Overige bekende problemen
-- API-beschikbaarheid, actuele prijzen, voorwaarden en licenties uit de Claude-audit zijn **niet** onafhankelijk gecontroleerd (zie DATA_LICENSES.md).
+- API-beschikbaarheid, actuele prijzen, voorwaarden en licenties uit de Claude-audit zijn **niet** volledig onafhankelijk gecontroleerd (live API-connectie wel getest).
 - Cloudmodelkeuze niet bevestigd (standaard lokaal).
-- Nog geen implementatie of integratietests voor databronnen, ledger, backtests of agents.
+- Nog geen implementatie of integratietests voor ledger, backtests of agents.
 - Beslissingslog-sjabloon aanwezig; concrete beslissingen blijven in DECISIONS.md.
 
 ## Projectgrenzen (ongewijzigd)
