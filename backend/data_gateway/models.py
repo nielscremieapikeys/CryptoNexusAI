@@ -11,7 +11,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 
 class DataSource(str, Enum):
@@ -42,30 +42,68 @@ class Asset(str, Enum):
 
 
 class OHLCV(BaseModel):
-    """Eén OHLCV-candle met bronvermelding en UTC-tijdstempels."""
+    """Eén OHLCV-candle met bronvermelding en UTC-tijdstempels.
+
+    volume mag None zijn wanneer de bron geen volume levert (bijv. CoinGecko OHLC).
+    quote_currency is de prijsvaluta (USDT voor Binance-paren, USD voor CoinGecko).
+    is_complete=False voor de nog lopende candle die later geüpdatet moet worden.
+    """
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    symbol: str = Field(..., description="Handelspaar, bijv. BTCUSDT")
+    symbol: str = Field(..., description="Handelspaar of asset-label, bijv. BTCUSDT of BTC-USD")
     interval: Interval
     open_time: datetime = Field(..., description="Candle openingstijd (UTC)")
     open: Decimal
     high: Decimal
     low: Decimal
     close: Decimal
-    volume: Decimal
+    volume: Decimal | None = Field(
+        default=None,
+        description="Basisvolume; None als de bron geen volume levert",
+    )
     close_time: datetime = Field(..., description="Candle sluitingstijd (UTC)")
     source: DataSource
+    quote_currency: str = Field(
+        default="USDT",
+        description="Prijsvaluta: USDT (Binance) of USD (CoinGecko), nooit verwisselen",
+    )
+    is_complete: bool = Field(
+        default=True,
+        description="False voor de nog open candle die later moet worden bijgewerkt",
+    )
     ingested_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @property
     def asset(self) -> str:
-        """Base-asset uit het symbool (bijv. BTC uit BTCUSDT)."""
-        return self.symbol[:-4] if self.symbol.endswith("USDT") else self.symbol
+        """Base-asset uit het symbool."""
+        if self.symbol.endswith("USDT"):
+            return self.symbol[:-4]
+        if self.symbol.endswith("-USD"):
+            return self.symbol[:-4]
+        if "-" in self.symbol:
+            return self.symbol.split("-")[0]
+        return self.symbol
+
+    @model_validator(mode="after")
+    def _basic_ohlc_sanity(self) -> "OHLCV":
+        if self.high < self.low:
+            raise ValueError(f"high < low: {self.high} < {self.low}")
+        if self.open <= 0 or self.high <= 0 or self.low <= 0 or self.close <= 0:
+            raise ValueError("OHLC-prijzen moeten positief zijn")
+        if self.volume is not None and self.volume < 0:
+            raise ValueError("volume mag niet negatief zijn")
+        return self
 
 
 class FreshnessCheck(BaseModel):
-    """Resultaat van een dataversheidscontrole."""
+    """Resultaat van een dataversheidscontrole.
+
+    Onderscheidt:
+    - age_seconds: leeftijd van de laatste candle open_time t.o.v. nu
+    - is_fresh: of die leeftijd binnen max_age_seconds valt
+    - incomplete_open: of de nieuwste candle nog niet gesloten is
+    """
 
     symbol: str
     interval: Interval
@@ -74,6 +112,7 @@ class FreshnessCheck(BaseModel):
     age_seconds: float | None
     is_fresh: bool
     max_age_seconds: int
+    incomplete_open: bool = False
 
 
 class DataQualityReport(BaseModel):
@@ -87,6 +126,7 @@ class DataQualityReport(BaseModel):
     missing_intervals: list[datetime]
     out_of_order_timestamps: int
     null_values: int
+    invalid_ohlc: int = 0
     quality_score: float = Field(..., ge=0.0, le=1.0)
 
 
