@@ -12,6 +12,7 @@
 | Budget | Voorgesteld uitgangspunt | €0, geen uitgaven zonder expliciete toestemming |
 | Eerste dataset | Voorgesteld uit audit | BTC/ETH/SOL/DOGE |
 | Cloud-LLM | Open | Standaard lokaal tot expliciete keuze; geen gevoelige gegevens versturen |
-| Hardware | Deels bekend | RTX 4060 Laptop 8 GB VRAM; RAM en SSD nog meten |
+| Hardware | Deels bekend | RTX 4060 Laptop 8 GB VRAM; RAM en SSD gemeten: 16 GB RAM, 88 GB vrije SSD-ruimte (masterplan adviseert ≥ 200 GB) |
+| Python-versie | Aandachtspunt | Geïnstalleerd: 3.14.6; masterplan specificeert 3.12+. Freqtrade vereist ≥ 3.11. Compatibiliteit met 3.14 nog onbekend — test vereist vóór fase 1. |
 
 Geen mining of wallets in de onderzoeksapplicatie. Geen echte orders, ook niet als optionele configuratie. Externe platformclaims uit de audit moeten vóór integratie worden geverifieerd.

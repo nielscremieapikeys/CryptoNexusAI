@@ -1,0 +1,32 @@
+# CryptoNexusAI basisconfiguratie (voorbeeld, geen geheimen)
+# Kopieer naar config/local.yaml en pas aan voor lokale ontwikkeling.
+# Nooit API-sleutels of wachtwoorden in dit bestand opnemen.
+
+project:
+  name: cryptonexusai
+  version: "0.1.0"
+  scope: "research, backtesting, papertrading (fictief geld alleen)"
+
+data:
+  assets: [BTC, ETH, SOL, DOGE]
+  intervals: ["1m", "1h", "1d"]
+  timezone: UTC
+  sources:
+    - binance_public
+    - coingecko
+
+paper:
+  engine: deterministic
+  initial_balance_usdt: 10000.0
+  fee_rate: 0.001
+  slippage_bps: 5
+
+risk:
+  max_position_pct_of_liquidity: 5.0
+  max_daily_loss_usdt: 500.0
+  max_exposure_pct: 20.0
+
+logging:
+  level: INFO
+  format: json
+  path: logs/app.log
