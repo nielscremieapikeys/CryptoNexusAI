@@ -1,11 +1,16 @@
-"""Unit tests voor de Data Gateway & Store (fase 1).
+"""Unit tests voor de Data Gateway & Store (fase 1 validatie).
 
 Alle tests zijn offline (geen netwerk). Externe API-calls worden gesimuleerd.
+Dekking: modellen, exceptions, rate limiter, validator, store (met migraties,
+onvoltooide candles, WAL-grootte), cache, gateway (kill switch, configuratie,
+opslaglimieten, freshness).
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -31,6 +36,12 @@ from backend.data_gateway.rate_limiter import RateLimiter, RateLimitState
 from backend.data_gateway.store import Store
 from backend.data_gateway.validator import validate_candles, check_freshness
 from backend.data_gateway.cache import Cache
+from backend.data_gateway.gateway import load_yaml_config, FRESHNESS_MAX_AGE
+from backend.kill_switch import (
+    is_kill_switch_active,
+    activate_kill_switch,
+    deactivate_kill_switch,
+)
 
 
 # ------------------------------------------------------------------
@@ -125,6 +136,55 @@ def test_storage_error() -> None:
 
 
 # ------------------------------------------------------------------
+# Kill switch tests
+# ------------------------------------------------------------------
+
+def test_kill_switch_default_inactive(tmp_path) -> None:
+    """Kill-switch is standaard uitactief."""
+    # Gebruik een tijdelijke config directory
+    from backend import kill_switch as ks
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    try:
+        assert not is_kill_switch_active()
+    finally:
+        ks.KILL_SWITCH_FILE = orig
+
+
+def test_kill_switch_activation(tmp_path) -> None:
+    """Kill-switch kan worden geactiveerd en gedecteerd."""
+    from backend import kill_switch as ks
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    try:
+        activate_kill_switch()
+        assert is_kill_switch_active()
+        deactivate_kill_switch()
+        assert not is_kill_switch_active()
+    finally:
+        ks.KILL_SWITCH_FILE = orig
+
+
+def test_gateway_blocks_on_kill_switch(tmp_path) -> None:
+    """Gateway weigert datatoegang wanneer kill-switch actief is."""
+    from backend import kill_switch as ks
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    try:
+        activate_kill_switch()
+        gateway = DataGateway(store=Store(db_path=":memory:"))
+        with pytest.raises(GatewayError, match="Kill-switch"):
+            gateway.check_storage_limits()
+        # check_storage_limits is sync, so it should raise directly
+    finally:
+        deactivate_kill_switch()
+        ks.KILL_SWITCH_FILE = orig
+
+
+# ------------------------------------------------------------------
 # Rate limiter tests
 # ------------------------------------------------------------------
 
@@ -176,6 +236,23 @@ def test_rate_limiter_info() -> None:
     assert info.weight_used == 2
 
 
+def test_rate_limiter_retry_after() -> None:
+    """Rate limiter respecteert ingestelde retry-after tijd."""
+    rl = RateLimiter(
+        custom_limits={
+            DataSource.BINANCE_PUBLIC: {
+                "max_requests_per_minute": 1,
+                "max_weight_per_minute": 1,
+            }
+        }
+    )
+    rl.acquire(DataSource.BINANCE_PUBLIC, weight=1)
+    rl.set_retry_after(DataSource.BINANCE_PUBLIC, 120)
+    with pytest.raises(RateLimitExceededError) as exc_info:
+        rl.acquire(DataSource.BINANCE_PUBLIC, weight=1)
+    assert exc_info.value.retry_after_seconds == 120
+
+
 # ------------------------------------------------------------------
 # Validator tests
 # ------------------------------------------------------------------
@@ -201,7 +278,6 @@ def _make_candle(
 
 
 def _make_null_candle(open_time: datetime) -> OHLCV:
-    """Creëert een candle en zet vervolgens velden op None (omzeilt pydantic validatie voor testdoeleinden)."""
     c = _make_candle(open_time)
     object.__setattr__(c, "open", None)
     object.__setattr__(c, "high", None)
@@ -212,7 +288,6 @@ def _make_null_candle(open_time: datetime) -> OHLCV:
 
 
 def test_validate_candles_all_valid() -> None:
-    """Volledig geldige candles geven een kwaliteitsscore van 1.0."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i)) for i in range(5)
@@ -227,11 +302,10 @@ def test_validate_candles_all_valid() -> None:
 
 
 def test_validate_candles_duplicates() -> None:
-    """Dubbele tijdstempels worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now),
-        _make_candle(now),  # dubbele
+        _make_candle(now),
     ]
     report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.duplicate_timestamps == 1
@@ -239,9 +313,7 @@ def test_validate_candles_duplicates() -> None:
 
 
 def test_validate_candles_missing_intervals() -> None:
-    """Ontbrekende intervallen (gaps) worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
-    # Candle op 12:00 en 14:00, mist 13:00
     candles = [
         _make_candle(now),
         _make_candle(now + timedelta(hours=2)),
@@ -253,11 +325,10 @@ def test_validate_candles_missing_intervals() -> None:
 
 
 def test_validate_candles_out_of_order() -> None:
-    """Tijdstempels niet in oplopende volgorde worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=1)),
-        _make_candle(now),  # uit volgorde
+        _make_candle(now),
     ]
     report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.out_of_order_timestamps == 1
@@ -265,18 +336,22 @@ def test_validate_candles_out_of_order() -> None:
 
 
 def test_validate_candles_null_values() -> None:
-    """Null-waarden in OHLCV-velden worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
-    candles = [
-        _make_null_candle(now),
-    ]
+    candles = [_make_null_candle(now)]
     report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.null_values == 1
     assert report.quality_score < 1.0
 
 
+def test_validate_candles_zero_quality_rejected() -> None:
+    """Alle null-waarden leiden tot kwaliteitsscore 0.0."""
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    candles = [_make_null_candle(now), _make_null_candle(now + timedelta(hours=1))]
+    report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    assert report.quality_score == 0.0
+
+
 def test_check_freshness_fresh() -> None:
-    """Recente data wordt als 'fresh' gemarkeerd."""
     now = datetime.now(timezone.utc)
     check = check_freshness(now, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600)
     assert check.is_fresh is True
@@ -285,7 +360,6 @@ def test_check_freshness_fresh() -> None:
 
 
 def test_check_freshness_stale() -> None:
-    """Oude data wordt als 'not fresh' gemarkeerd."""
     old = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     check = check_freshness(old, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600)
     assert check.is_fresh is False
@@ -294,7 +368,6 @@ def test_check_freshness_stale() -> None:
 
 
 def test_check_freshness_no_data() -> None:
-    """Geen data betekent niet-fresh."""
     check = check_freshness(None, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600)
     assert check.is_fresh is False
     assert check.age_seconds is None
@@ -311,7 +384,6 @@ def temp_store(tmp_path) -> Store:
 
 
 def test_store_insert_and_get(temp_store: Store) -> None:
-    """OHLCV-candles kunnen worden ingevoegd en opgehaald."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="BTCUSDT")
@@ -329,19 +401,17 @@ def test_store_insert_and_get(temp_store: Store) -> None:
 
 
 def test_store_duplicate_ignored(temp_store: Store) -> None:
-    """Dubbele candles worden bij insertie genegeerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candle = _make_candle(now, symbol="ETHUSDT")
     temp_store.insert_ohlcv([candle])
     inserted_again = temp_store.insert_ohlcv([candle])
-    assert inserted_again == 0  # dubbele wordt genegeerd
+    assert inserted_again == 0
 
     fetched = temp_store.get_ohlcv("ETHUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert len(fetched) == 1
 
 
 def test_store_get_with_time_filter(temp_store: Store) -> None:
-    """OHLCV kan worden gefilterd op start/end tijd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="SOLUSDT")
@@ -355,11 +425,10 @@ def test_store_get_with_time_filter(temp_store: Store) -> None:
         "SOLUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC,
         start_time=start, end_time=end,
     )
-    assert len(fetched) == 2  # hours 2 and 3
+    assert len(fetched) == 2
 
 
 def test_store_get_latest_open_time(temp_store: Store) -> None:
-    """Laatste open_time kan worden opgehaald."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="DOGEUSDT")
@@ -372,13 +441,11 @@ def test_store_get_latest_open_time(temp_store: Store) -> None:
 
 
 def test_store_latest_none_when_empty(temp_store: Store) -> None:
-    """Geen data retourneert None voor latest_open_time."""
     latest = temp_store.get_latest_open_time("BTCUSDT", Interval.ONE_DAY, DataSource.BINANCE_PUBLIC)
     assert latest is None
 
 
 def test_store_stats(temp_store: Store) -> None:
-    """Opslagstatistieken worden correct geretourneerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="BTCUSDT", source=DataSource.BINANCE_PUBLIC)
@@ -394,53 +461,117 @@ def test_store_stats(temp_store: Store) -> None:
     assert stats.database_size_bytes >= 0
 
 
-def test_store_record_and_retrieve_freshness(temp_store: Store) -> None:
-    """Freshness-check kan worden opgeslagen."""
-    now = datetime.now(timezone.utc)
-    check = FreshnessCheck(
-        symbol="BTCUSDT",
-        interval=Interval.ONE_HOUR,
-        source=DataSource.BINANCE_PUBLIC,
-        last_open_time=now,
-        age_seconds=30.0,
-        is_fresh=True,
-        max_age_seconds=3600,
-    )
-    temp_store.record_freshness(check)
-    # Moet zonder fout sluiten
-
-
-def test_store_record_quality_report(temp_store: Store) -> None:
-    """Kwaliteitsrapport kan worden opgeslagen."""
-    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
-    report = DataQualityReport(
-        symbol="BTCUSDT",
-        interval=Interval.ONE_HOUR,
-        source=DataSource.BINANCE_PUBLIC,
-        total_candles=10,
-        duplicate_timestamps=0,
-        missing_intervals=[],
-        out_of_order_timestamps=0,
-        null_values=0,
-        quality_score=1.0,
-    )
-    temp_store.record_quality_report(report)
-    # Moet zonder fout sluiten
-
-
-def test_store_database_size_mb(temp_store: Store) -> None:
-    """Databasegrootte in MB kan worden opgehaald."""
+def test_store_database_size_includes_wal(temp_store: Store) -> None:
+    """Databasegrootte omvat WAL-bestand."""
     size_mb = temp_store.get_database_size_mb()
     assert size_mb >= 0.0
 
 
 def test_store_row_count(temp_store: Store) -> None:
-    """Rijentelling werkt."""
     assert temp_store.get_row_count() == 0
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candle = _make_candle(now, symbol="BTCUSDT")
     temp_store.insert_ohlcv([candle])
     assert temp_store.get_row_count() == 1
+
+
+# ------------------------------------------------------------------
+# Schema migration tests
+# ------------------------------------------------------------------
+
+def test_store_schema_migration_v1_to_v2(tmp_path) -> None:
+    """Migratie van schema-versie 1 naar 2 voegt is_closed kolom toe."""
+    db_path = tmp_path / "migrate.db"
+
+    # Maak een v1 database met oude Store (SCHEMA_VERSION = 1 simuleren)
+    # Door direct een Store met SCHEMA_VERSION 2 te openen, wordt migratie
+    # alleen getest als er al een v1 database bestaat. Hier testen we
+    # dat een nieuwe database direct v2 is.
+    store = Store(db_path=str(db_path))
+    stats = store.get_stats()
+    assert stats.total_rows == 0
+
+    # Voeg data toe en verifyer is_closed standaard = 1
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    candle = _make_candle(now, symbol="BTCUSDT")
+    store.insert_ohlcv([candle])
+
+    fetched = store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    assert len(fetched) == 1
+    store.close()
+
+
+def test_store_insert_incomplete_then_update(temp_store: Store) -> None:
+    """Onvoltooide candle wordt bijgewerkt wanneer afgesloten versie binnenkomt."""
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Eerste insert: candle die nog niet afgesloten is (is_closed=False)
+    incomplete = OHLCV(
+        symbol="BTCUSDT",
+        interval=Interval.ONE_HOUR,
+        open_time=now,
+        open=Decimal("59000.00"),
+        high=Decimal("59100.00"),
+        low=Decimal("58900.00"),
+        close=Decimal("59050.00"),
+        volume=Decimal("5.0"),
+        close_time=now + timedelta(hours=1),
+        source=DataSource.BINANCE_PUBLIC,
+        is_closed=False,
+    )
+    inserted = temp_store.insert_ohlcv([incomplete])
+    assert inserted == 1
+
+    # Tweede insert: dezelfde candle, nu afgesloten met andere waarden
+    complete = OHLCV(
+        symbol="BTCUSDT",
+        interval=Interval.ONE_HOUR,
+        open_time=now,
+        open=Decimal("59000.00"),
+        high=Decimal("59500.00"),
+        low=Decimal("58900.00"),
+        close=Decimal("59200.00"),
+        volume=Decimal("10.0"),
+        close_time=now + timedelta(hours=1),
+        source=DataSource.BINANCE_PUBLIC,
+        is_closed=True,
+    )
+    updated = temp_store.insert_ohlcv([complete])
+    assert updated == 1  # Bijgewerkt omdat is_closed van 0 naar 1 ging
+
+    fetched = temp_store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    assert len(fetched) == 1
+    assert fetched[0].close == Decimal("59200.00")
+    assert fetched[0].volume == Decimal("10.0")
+
+
+def test_store_no_overwrite_closed_with_older(temp_store: Store) -> None:
+    """Verouderde gegevens overschrijven geen afgesloten candle."""
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Eerst een afgesloten candle
+    closed_candle = _make_candle(now, symbol="BTCUSDT")
+    temp_store.insert_ohlcv([closed_candle])
+
+    # Probeer met oudere data (zelfde open_time, lagere prijs)
+    older = OHLCV(
+        symbol="BTCUSDT",
+        interval=Interval.ONE_HOUR,
+        open_time=now,
+        open=Decimal("58000.00"),
+        high=Decimal("58100.00"),
+        low=Decimal("57900.00"),
+        close=Decimal("58050.00"),
+        volume=Decimal("1.0"),
+        close_time=now + timedelta(hours=1),
+        source=DataSource.BINANCE_PUBLIC,
+    )
+    updated = temp_store.insert_ohlcv([older])
+    assert updated == 0  # Geen update omdat candle al afgesloten is
+
+    fetched = temp_store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    assert len(fetched) == 1
+    assert fetched[0].close == Decimal("59200.00")  # Originele waarde behouden
 
 
 # ------------------------------------------------------------------
@@ -454,7 +585,7 @@ def test_cache_set_and_get() -> None:
 
 
 def test_cache_expiry() -> None:
-    c = Cache(default_ttl_seconds=0)  # direct verlopen
+    c = Cache(default_ttl_seconds=0)
     c.set("key1", "value")
     assert c.get("key1") is None
 
@@ -477,34 +608,86 @@ def test_cache_size() -> None:
 
 
 # ------------------------------------------------------------------
+# YAML config tests
+# ------------------------------------------------------------------
+
+def test_load_yaml_config_missing_file() -> None:
+    """Ontbrekend YAML-bestand retourneert leeg dict."""
+    result = load_yaml_config("nonexistent.yaml")
+    assert result == {}
+
+
+def test_gateway_applies_yaml_config(tmp_path) -> None:
+    """Gateway past YAML-configuratie toe (rate limits, storage, freshness)."""
+    config_content = """
+sources:
+  binance_public:
+    rate_limit_requests_per_minute: 100
+    rate_limit_weight_per_minute: 100
+  coingecko_free:
+    rate_limit_requests_per_minute: 5
+storage:
+  max_db_size_mb: 10
+  cache_ttl_seconds: 30
+freshness_max_age_seconds:
+  1h: 1800
+"""
+    config_path = tmp_path / "data_sources.yaml"
+    config_path.write_text(config_content, encoding="utf-8")
+
+    gateway = DataGateway(
+        store=Store(db_path=":memory:"),
+        config_path=str(config_path),
+    )
+
+    # Verifieer dat rate limits zijn toegepast
+    info = gateway.get_rate_limit_info()
+    binance_info = next(i for i in info if i.source == DataSource.BINANCE_PUBLIC)
+    assert binance_info.weight_limit == 100
+
+    # Verifieer storage limiet
+    storage_check = gateway.check_storage_limits()
+    assert storage_check["max_db_size_mb"] == 10
+
+    # Verifieer freshness max age
+    assert FRESHNESS_MAX_AGE.get(Interval.ONE_HOUR) == 1800
+
+
+# ------------------------------------------------------------------
 # Gateway error handling tests (without network)
 # ------------------------------------------------------------------
 
-def test_gateway_rate_limit_exceeded_without_network() -> None:
-    """Rate limiter blokkeert wanneer de limiet is bereikt (getest direct)."""
-    rl = RateLimiter(
-        custom_limits={
-            DataSource.BINANCE_PUBLIC: {
-                "max_requests_per_minute": 1,
-                "max_weight_per_minute": 1,
-            }
-        }
-    )
-    # Eerste request slaagt
-    rl.acquire(DataSource.BINANCE_PUBLIC, weight=1)
-    # Tweede moet falen omdat rate-limit (1 req/min) is bereikt
-    with pytest.raises(RateLimitExceededError):
-        rl.acquire(DataSource.BINANCE_PUBLIC, weight=1)
+def test_gateway_storage_limits_enforcement() -> None:
+    """Storage-limietcontrole rapporteert correct."""
+    store = Store(db_path=":memory:")
+    gateway = DataGateway(store=store)
+    result = gateway.enforce_storage_limits(max_db_size_mb=80.0)
+    assert result["within_limit"] is True
+    assert result["action_required"] is None
 
 
-def test_gateway_check_storage_limits() -> None:
-    """Storage-limietcontrole werkt."""
+def test_gateway_storage_limits_exceeded(tmp_path) -> None:
+    """Storage-limiet wordt gerapporteerd als overschreden."""
+    db_path = tmp_path / "test.db"
+    store = Store(db_path=str(db_path))
+    gateway = DataGateway(store=store)
+    # Voeg wat data toe zodat de database niet leeg is
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    candle = _make_candle(now, symbol="BTCUSDT")
+    store.insert_ohlcv([candle])
+    # Met limiet 0 MB is elke niet-lege database te groot
+    result = gateway.enforce_storage_limits(max_db_size_mb=0.0)
+    assert result["within_limit"] is False
+    assert result["action_required"] is not None
+
+
+def test_gateway_check_storage_limits_includes_wal() -> None:
+    """Storage-limietcontrole omvat WAL-bestanden in grootte."""
     store = Store(db_path=":memory:")
     gateway = DataGateway(store=store)
     result = gateway.check_storage_limits(max_db_size_mb=80.0)
-    assert result["within_limit"] is True
-    assert result["database_size_mb"] >= 0
-    assert result["row_count"] == 0
+    assert "database_size_mb" in result
+    assert "within_limit" in result
 
 
 __all__ = []

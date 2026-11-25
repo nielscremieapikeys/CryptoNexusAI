@@ -3,7 +3,12 @@
 Exporteert de DataGateway en bijbehorende modellen.
 """
 
-from .gateway import DataGateway, DEFAULT_SYMBOLS, DEFAULT_INTERVALS
+from .gateway import (
+    DataGateway,
+    DEFAULT_SYMBOLS,
+    DEFAULT_INTERVALS,
+    load_yaml_config,
+)
 from .models import (
     DataSource,
     Interval,
@@ -28,6 +33,7 @@ __all__ = [
     "DataGateway",
     "DEFAULT_SYMBOLS",
     "DEFAULT_INTERVALS",
+    "load_yaml_config",
     "DataSource",
     "Interval",
     "Asset",

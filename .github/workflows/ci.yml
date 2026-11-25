@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, kilo/phase-0, grok/phase-0-review]
+    branches: [main, kilo/phase-0, kilo/phase-1-data, kilo/phase-1-validation, grok/phase-0-review, grok/phase-1-review]
   pull_request:
     branches: [main]
 

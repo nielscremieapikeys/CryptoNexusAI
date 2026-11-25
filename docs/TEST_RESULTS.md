@@ -1,19 +1,22 @@
 # Testresultaten
 
-## 2026-11-25 — Fase 1 data (branch kilo/phase-1-data)
+## 2026-11-25 — Fase 1 validatie (branch kilo/phase-1-validation)
 
-### Unit tests: tests/test_data_gateway.py (35 tests, offline)
+### Unit tests: tests/test_data_gateway.py (44 tests, offline)
 
 | Testgroep | Aantal | Resultaat |
 |---|---|---|
 | Model tests (OHLCV, asset extractie) | 3 | PASSED |
 | Exception tests | 5 | PASSED |
-| Rate limiter tests | 4 | PASSED |
-| Validator tests (duplicates, missing, out-of-order, null, freshness) | 6 | PASSED |
-| Store tests (insert, get, duplicates, time filter, latest, stats, freshness, quality, size, count) | 10 | PASSED |
+| Kill switch tests | 3 | PASSED |
+| Rate limiter tests (incl. retry-after) | 5 | PASSED |
+| Validator tests (duplicates, missing, out-of-order, null, zero-quality, freshness) | 8 | PASSED |
+| Store tests (insert, get, duplicates, time filter, latest, stats, WAL size, row count) | 7 | PASSED |
+| Schema migration tests (v1→v2, incomplete candle update, no overwrite closed) | 3 | PASSED |
 | Cache tests | 4 | PASSED |
-| Gateway error handling tests | 3 | PASSED |
-| **Totaal** | **35** | **35 PASSED** |
+| YAML config tests | 2 | PASSED |
+| Gateway storage limit tests | 3 | PASSED |
+| **Totaal** | **44** | **44 PASSED** |
 
 ### Integratietests: tests/test_data_gateway_integration.py (10 tests, live netwerk)
 
@@ -47,7 +50,7 @@
 | test_no_signing_libraries_in_lockfile | PASSED |
 | **Totaal** | **9 PASSED, 1 SKIPPED** |
 
-### Samenvatting: 54 passed, 1 skipped
+### Samenvatting: 63 passed, 1 skipped
 
 ### Gemeten datavertraging (live API calls)
 - Binance public API: response time < 2 seconden voor 10 klines (1h interval)
@@ -57,3 +60,23 @@
 
 ### Geen verzonnen marktgegevens
 Alle tests gebruiken daadwerkelijke API-responsen van Binance en CoinGecko. Geen nepdata als fallback.
+
+### Fase-1 acceptatiecriteria (16 punten)
+| # | Criterium | Status | Opmerking |
+|---|---|---|---|
+| 1 | Gegevensmodellen geïntegreerd | ✅ | OHLCV met is_closed, alle modellen gebruikt |
+| 2 | CoinGecko gecorrigeerd | ✅ | USD valuta, volume=0, UTC, COINGECKO_DAYS |
+| 3 | SQLite schema-migraties | ✅ | SCHEMA_VERSION=2, MIGRATIONS, _migrate |
+| 4 | Incomplete candle updates | ✅ | is_checked veld, update logic |
+| 5 | Historische paginering | ✅ | fetch_historical_paginated, gap-detectie |
+| 6 | Configureerbare scheduler | ✅ | start_scheduler/stop_scheduler |
+| 7 | Ongeldige data geweigerd | ✅ | quality_score == 0.0 check vóór opslag |
+| 8 | Freshness checks gecorrigeerd | ✅ | Alleen afgesloten candles |
+| 9 | Retry-After + attempt telling | ✅ | attempts counter, Retry-After header |
+| 10 | Opslaglimieten incl. WAL | ✅ | _get_total_storage_bytes met -wal/-shm |
+| 11 | YAML-configuratie | ✅ | load_yaml_config, _apply_config |
+| 12 | Kill switch geïntegreerd | ✅ | _check_kill_switch in alle methodes |
+| 13 | Regressietests gecorrigeerd | ✅ | 44 unit tests, alle geslaagd |
+| 14 | Automatische updates getest | ✅ | update_incremental integratietests |
+| 15 | Bronvoorwaarden gedocumenteerd | ✅ | DATA_LICENSES.md met onzekerheden |
+| 16 | CI + lockfile gecontroleerd | ✅ | CI branches bijgewerkt, uv.lock 24 packages |

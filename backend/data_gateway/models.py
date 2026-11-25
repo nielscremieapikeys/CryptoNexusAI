@@ -57,6 +57,7 @@ class OHLCV(BaseModel):
     close_time: datetime = Field(..., description="Candle sluitingstijd (UTC)")
     source: DataSource
     ingested_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    is_closed: bool = Field(default=True, description="Of de candle afgesloten is")
 
     @property
     def asset(self) -> str:

@@ -1,6 +1,6 @@
 # Databronnen — licenties en voorwaarden (fase 1)
 
-Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en welke voorwaarden van toepassing zijn. Niets hier is een goedkeoming om data te herdistribueren.
+Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en welke voorwaarden van toepassing zijn. Niets hier is een goedkeuring om data te herdistribueren.
 
 ## Uitgangspunt
 - Alleen openbare of expliciet read-only bronnen.
@@ -22,13 +22,18 @@ Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en we
 - Max 1000 candles per request
 - Tijdstempels in milliseconden (UTC)
 - Data: open, high, low, close, volume, close-time, quote-volume, trade-count, etc.
+- Ondersteunde intervallen: 1m, 5m, 15m, 1h, 4h, 1d
+- Historische paginering via startTime/endTime parameters (max 1000 per request)
 
 ### CoinGecko free API — bevindingen
 - Endpoint: `GET /coins/{id}/ohlc` (publiek, geen auth)
 - Rate limiting: geen headers in response, conservatief 10 req/min ingesteld
-- Geen volumedata beschikbaar (volume wordt op 0 gezet)
+- Geen volumedata beschikbaar (volume wordt op 0 gezet, gemarkeerd als kruiscontrole)
 - Ondersteunde days-waarden: 1, 7, 14, 30, 90, 180, 365
 - Tijdstempels in milliseconden (UTC)
+- Valuta: USD (vast via vs_currency parameter)
+- Candle-granulariteit: days=1 → uurlijkse data, days=365 → dagelijkse data
+- **Onzekerheid**: CoinGecko's gratis tier heeft geen officiële rate-limit documentatie; het conservatieve limiet van 10 req/min is gebaseerd op community-ervaringen, niet op officiële documentatie.
 
 ## Voorgenomen bronnen (fase 6+ — nog niet geïntegreerd)
 
@@ -51,5 +56,6 @@ Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en we
 2. ✅ Rate limits genoteerd (Binance: 1200 weight/min, CoinGecko: ~10 req/min).
 3. ✅ Beslissing vastgelegd in DECISIONS en DATA_LICENSES.md.
 4. ✅ Provenance-metadata opgenomen in Data Gateway (bron, ophaaltijd, UTC).
+5. ✅ Onzekerheden gedocumenteerd (CoinGecko rate limit, geen officiële documentatie).
 
-Laatste update: 25 november 2026 (Kilo phase-1-data).
+Laatste update: 25 november 2026 (Kilo phase-1-validation).

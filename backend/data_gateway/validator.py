@@ -85,12 +85,16 @@ def validate_candles(
                 missing += expected_step
 
     # Kwaliteitsscore: 1.0 minus straffen voor elk probleem
+    # Wanneer alle velden van alle candles null zijn, is score 0.0
     penalty = 0.0
     if total > 0:
         penalty += (duplicate_timestamps / total) * 0.4
         penalty += (len(missing_intervals) / max(total, 1)) * 0.3
         penalty += (out_of_order / max(total, 1)) * 0.2
         penalty += (null_values / max(total, 1)) * 0.1
+        # Extra straf wanneer alle candles volledig ongeldig zijn (alle velden null)
+        if null_values == total:
+            penalty = 1.0
     quality_score = max(0.0, min(1.0, 1.0 - penalty))
 
     return DataQualityReport(
