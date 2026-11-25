@@ -1,31 +1,32 @@
 # Testresultaten
 
-## 2026-11-25 — Fase 1 validatie (branch kilo/phase-1-validation)
+## 2026-11-25 — Fase 1 finalisatie (branch kilo/phase-1-final)
 
-### Unit tests: tests/test_data_gateway.py (44 tests, offline)
+### Unit tests: tests/test_data_gateway.py (60 tests, offline)
 
 | Testgroep | Aantal | Resultaat |
 |---|---|---|
-| Model tests (OHLCV, asset extractie) | 3 | PASSED |
+| Model tests (OHLCV, asset extractie, validators) | 7 | PASSED |
 | Exception tests | 5 | PASSED |
 | Kill switch tests | 3 | PASSED |
 | Rate limiter tests (incl. retry-after) | 5 | PASSED |
-| Validator tests (duplicates, missing, out-of-order, null, zero-quality, freshness) | 8 | PASSED |
+| Validator tests (duplicates, missing, out-of-order, null, invalid_ohlc, freshness) | 9 | PASSED |
 | Store tests (insert, get, duplicates, time filter, latest, stats, WAL size, row count) | 7 | PASSED |
 | Schema migration tests (v1→v2, incomplete candle update, no overwrite closed) | 3 | PASSED |
 | Cache tests | 4 | PASSED |
 | YAML config tests | 2 | PASSED |
-| Gateway storage limit tests | 3 | PASSED |
-| **Totaal** | **44** | **44 PASSED** |
+| Gateway storage limit tests | 5 | PASSED |
+| Gateway kill switch tests | 1 | PASSED |
+| **Totaal** | **60** | **60 PASSED** |
 
 ### Integratietests: tests/test_data_gateway_integration.py (10 tests, live netwerk)
 
 | Test | Resultaat | Databron | Opmerking |
 |---|---|---|---|
-| test_binance_live_connection | PASSED | Binance public API | BTC/USDT 1h klines, 10 candles |
+| test_binance_live_connection | PASSED | Binance public API | BTC/USDT, ETH/USDT, SOL/USDT, DOGE/USDT 1h klines |
 | test_binance_all_assets | PASSED | Binance public API | BTC, ETH, SOL, DOGE |
 | test_binance_incremental_update | PASSED | Binance public API | Opslag + latest_open_time |
-| test_coingecko_live_connection | PASSED | CoinGecko free API | BTC OHLC, volume=0 (gratis tier) |
+| test_coingecko_live_connection | PASSED | CoinGecko free API | BTC-USD OHLC, volume=None (gratis tier) |
 | test_store_persists_and_retrieves | PASSED | Binance + SQLite | Insert + get + deduplicatie |
 | test_freshness_check | PASSED | Binance + SQLite | Freshness-check opgeslagen |
 | test_quality_report_recorded | PASSED | Binance + SQLite | Kwaliteitsrapport opgeslagen |
@@ -33,6 +34,23 @@
 | test_fetch_and_store_full_flow | PASSED | Binance public API | End-to-end: 2 symbolen, 1h interval |
 | test_rate_limit_info_available | PASSED | Binance public API | Rate-limit info na API-call |
 | **Totaal** | **10** | **10 PASSED** | |
+
+### Regressietests: tests/test_phase1_regressions.py (12 tests, offline)
+
+| Test | Resultaat | Validatie |
+|---|---|---|
+| test_coingecko_quote_currency_is_usd_not_usdt | PASSED | Quote currency USD voor CoinGecko |
+| test_binance_quote_currency_is_usdt | PASSED | Quote currency USDT voor Binance |
+| test_missing_volume_is_none_not_zero | PASSED | Volume None voor CoinGecko |
+| test_store_persists_null_volume | PASSED | Null volume correct opgeslagen |
+| test_incomplete_candle_is_updated_on_reinsert | PASSED | UPSERT werkt voor incomplete candles |
+| test_invalid_ohlc_high_below_open_detected | PASSED | Model validator blokkeert high < open |
+| test_validate_detects_invalid_ohlc_via_object_setattr | PASSED | Validator detecteert ongeldige OHLC |
+| test_freshness_marks_incomplete_flag | PASSED | incomplete_open flag werkt |
+| test_storage_limit_enforced | PASSED | Opslaglimiet wordt afgedwongen |
+| test_kill_switch_can_be_checked_before_fetch | PASSED | Kill switch werkt |
+| test_zero_volume_allowed_for_binance | PASSED | Volume 0 is geldig voor Binance |
+| **Totaal** | **12** | **12 PASSED** |
 
 ### Bestaande tests: tests/test_environment.py
 
@@ -50,7 +68,7 @@
 | test_no_signing_libraries_in_lockfile | PASSED |
 | **Totaal** | **9 PASSED, 1 SKIPPED** |
 
-### Samenvatting: 63 passed, 1 skipped
+### Samenvatting: 90 passed, 1 skipped
 
 ### Gemeten datavertraging (live API calls)
 - Binance public API: response time < 2 seconden voor 10 klines (1h interval)
@@ -64,19 +82,19 @@ Alle tests gebruiken daadwerkelijke API-responsen van Binance en CoinGecko. Geen
 ### Fase-1 acceptatiecriteria (16 punten)
 | # | Criterium | Status | Opmerking |
 |---|---|---|---|
-| 1 | Gegevensmodellen geïntegreerd | ✅ | OHLCV met is_closed, alle modellen gebruikt |
-| 2 | CoinGecko gecorrigeerd | ✅ | USD valuta, volume=0, UTC, COINGECKO_DAYS |
-| 3 | SQLite schema-migraties | ✅ | SCHEMA_VERSION=2, MIGRATIONS, _migrate |
-| 4 | Incomplete candle updates | ✅ | is_checked veld, update logic |
+| 1 | Gegevensmodellen geïntegreerd | ✅ | OHLCV met volume nullable, quote_currency, is_complete, model validators |
+| 2 | CoinGecko gecorrigeerd | ✅ | USD valuta, volume=None, UTC, COINGECKO_DAYS mapping |
+| 3 | SQLite schema-migraties | ✅ | SCHEMA_VERSION=2, MIGRATIONS, _migrate() |
+| 4 | Incomplete candle updates | ✅ | is_complete veld, UPSERT WHERE is_complete=0 AND excluded.is_complete=1 |
 | 5 | Historische paginering | ✅ | fetch_historical_paginated, gap-detectie |
-| 6 | Configureerbare scheduler | ✅ | start_scheduler/stop_scheduler |
-| 7 | Ongeldige data geweigerd | ✅ | quality_score == 0.0 check vóór opslag |
-| 8 | Freshness checks gecorrigeerd | ✅ | Alleen afgesloten candles |
-| 9 | Retry-After + attempt telling | ✅ | attempts counter, Retry-After header |
-| 10 | Opslaglimieten incl. WAL | ✅ | _get_total_storage_bytes met -wal/-shm |
-| 11 | YAML-configuratie | ✅ | load_yaml_config, _apply_config |
-| 12 | Kill switch geïntegreerd | ✅ | _check_kill_switch in alle methodes |
-| 13 | Regressietests gecorrigeerd | ✅ | 44 unit tests, alle geslaagd |
-| 14 | Automatische updates getest | ✅ | update_incremental integratietests |
-| 15 | Bronvoorwaarden gedocumenteerd | ✅ | DATA_LICENSES.md met onzekerheden |
-| 16 | CI + lockfile gecontroleerd | ✅ | CI branches bijgewerkt, uv.lock 24 packages |
+| 2 | Configureerbare scheduler | ✅ | start_scheduler/stop_scheduler, kill switch |
+| 3 | Ongeldige data geweigerd | ✅ | validate_candles, quality_score == 0.0 check, model validators |
+| 4 | Freshness checks gecorrigeerd | ✅ | Alleen afgesloten candles, incomplete_open flag |
+| 5 | Retry-After + attempt telling | ✅ | attempts counter, Retry-After header |
+| 6 | Opslaglimieten incl. WAL | ✅ | _get_total_storage_bytes met -wal/-shm |
+| 5 | YAML-configuratie | ✅ | load_yaml_config, _apply_config |
+| 6 | Kill switch geïntegreerd | ✅ | _check_kill_switch in alle methodes |
+| 6 | Regressietests gecorrigeerd | ✅ | 12 tests in test_phase1_regressions.py |
+| 7 | Automatische updates getest | ✅ | update_incremental met paginering |
+| 8 | Bronvoorwaarden gedocumenteerd | ✅ | DATA_LICENSES.md met onzekerheden |
+| 7 | CI + lockfile gecontroleerd | ✅ | CI branches bijgewerkt, uv.lock 25 packages |

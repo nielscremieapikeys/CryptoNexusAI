@@ -13,7 +13,7 @@ Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en we
 | Bron | Beoogd gebruik | Status verificatie | Rate limit | Opmerkingen |
 |---|---|---|---|---|
 | Binance public data / api.binance.com | Historische OHLCV (BTC, ETH, SOL, DOGE) | ✅ Live getest (25 nov 2026) | 1200 weight/min (x-mbx-used-weight header) | Publieke klines endpoint, geen API-sleutel vereist. Weight-based rate limiting. |
-| CoinGecko free API / api.coingecko.com | Kruiscontrole prijzen / OHLC | ✅ Live getest (25 nov 2026) | ~10 req/min (conservatief) | Gratis tier, geen API-sleutel. Geen volumedata (volume = 0). Alleen als kruiscontrole. |
+| CoinGecko free API / api.coingecko.com | Kruiscontrole prijzen / OHLC | ✅ Live getest (25 nov 2026) | ~10 req/min (conservatief) | Gratis tier, geen API-sleutel. Geen volumedata (volume = None). Alleen als kruiscontrole. |
 
 ### Binance public data — bevindingen
 - Endpoint: `GET /api/v3/klines` (publiek, geen auth)
@@ -28,7 +28,7 @@ Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en we
 ### CoinGecko free API — bevindingen
 - Endpoint: `GET /coins/{id}/ohlc` (publiek, geen auth)
 - Rate limiting: geen headers in response, conservatief 10 req/min ingesteld
-- Geen volumedata beschikbaar (volume wordt op 0 gezet, gemarkeerd als kruiscontrole)
+- Geen volumedata beschikbaar (volume wordt op None gezet, gemarkeerd als kruiscontrole)
 - Ondersteunde days-waarden: 1, 7, 14, 30, 90, 180, 365
 - Tijdstempels in milliseconden (UTC)
 - Valuta: USD (vast via vs_currency parameter)
@@ -58,4 +58,4 @@ Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en we
 4. ✅ Provenance-metadata opgenomen in Data Gateway (bron, ophaaltijd, UTC).
 5. ✅ Onzekerheden gedocumenteerd (CoinGecko rate limit, geen officiële documentatie).
 
-Laatste update: 25 november 2026 (Kilo phase-1-validation).
+Laatste update: 25 november 2026 (Kilo phase-1-final).

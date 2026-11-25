@@ -131,13 +131,16 @@ def test_binance_incremental_update() -> None:
 # ------------------------------------------------------------------
 
 def test_coingecko_live_connection() -> None:
-    """CoinGecko gratis API is bereikbaar en retourneert geldige OHLC."""
+    """CoinGecko gratis API is bereikbaar en retourneert geldige OHLC.
+
+    CoinGecko biedt geen volumedata (volume = None).
+    """
 
     async def _run_test() -> None:
         gateway = _make_gateway()
         try:
             candles = await gateway._fetch_from_source(
-                DataSource.COINGECKO_FREE, "BTCUSDT", Interval.ONE_HOUR, limit=10
+                DataSource.COINGECKO_FREE, "BTC-USD", Interval.ONE_HOUR, limit=10
             )
             assert len(candles) > 0
             for c in candles:
@@ -145,7 +148,8 @@ def test_coingecko_live_connection() -> None:
                 assert c.open > 0
                 assert c.high >= c.low
                 assert c.close > 0
-                assert c.volume == 0
+                # CoinGecko gratis tier heeft geen volumedata
+                assert c.volume is None
         finally:
             await gateway.close()
 

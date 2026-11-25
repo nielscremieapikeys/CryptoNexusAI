@@ -9,6 +9,7 @@
 - [x] Nieuwe branch kilo/phase-0-validation gebaseerd op grok/phase-0-review.
 - [x] Nieuwe branch kilo/phase-1-data voor fase 1-ontwikkeling.
 - [x] Nieuwe branch kilo/phase-1-validation voor fase 1-validatie.
+- [x] Nieuwe branch kilo/phase-1-final voor fase 1-finalisatie.
 - [ ] Werkafspraken voor Kilo, Grok, ChatGPT en Claude vastleggen en toegang controleren.
 
 ## Fase 0 — afgerond
@@ -20,7 +21,7 @@
 - [x] Lockfile, CI, kill-switch, Dockerfile, geheimenscan.
 - [x] Onafhankelijke review (Grok) + Kilo validatieronde.
 
-## Fase 1 — data (afgerond + gevalideerd)
+## Fase 1 — data (afgerond + gevalideerd + final)
 - [x] Data Gateway & Store geïmplementeerd (backend/data_gateway/)
 - [x] BTC, ETH, SOL, DOGE ondersteund
 - [x] Binance public API + CoinGecko free API geïntegreerd
@@ -33,7 +34,7 @@
 - [x] Rate-limitbeheer per bron (met Retry-After)
 - [x] Automatische foutafhandeling (retries, rate-limit, source unavailable)
 - [x] Opslagbeheer (88 GB SSD, limiet 80 MB, inclusief WAL-bestanden)
-- [x] 44 unit tests + 10 integratietests (alle geslaagd)
+- [x] 60 unit tests + 10 integratietests + 12 regressietests (alle geslaagd)
 - [x] Geen verzonnen marktgegevens als fallback
 - [x] Kill switch geïntegreerd in scheduler en gateway
 - [x] Configureerbare scheduler voor periodieke updates

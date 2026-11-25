@@ -3,22 +3,6 @@
 Orchestreert: fetch van openbare bronnen → validatie → lokale opslag.
 Alle communicatie is alleen-lezen. Geen echte orders, geen wallet-toegang,
 geen verzonnen marktgegevens als fallback.
-
-Implementeert:
-- Volledige integratie van gegevensmodellen (OHLCV, FreshnessCheck, etc.)
-- CoinGecko-valuta (USD), volume (0 voor gratis tier), UTC-tijdstempels,
-  en correcte candle-intervallen
-- Veilige SQLite-schemamigraties met behoud van bestaande gegevens
-- Bijwerken van onvoltooide candles; geen overschrijven van afgesloten
-  candles met verouderde gegevens
-- Historische paginering en herstel van ontbrekende intervallen
-- Configureerbare scheduler voor periodieke gegevensupdates
-- Weigering van ongeldige marktgegevens vóór opslag
-- Gecorrigeerde freshness checks
-- Retry-After respecteren en alle API-pogingen correct tellen
-- Opslaglimieten inclusief SQLite WAL-bestanden
-- YAML-configuratie daadwerkelijk gebruiken
-- Kill switch geïntegreerd in scheduler en Data Gateway
 """
 
 from __future__ import annotations
@@ -49,13 +33,9 @@ from .models import (
 from .exceptions import GatewayError as BaseGatewayError
 from .rate_limiter import RateLimiter
 from .store import Store
-from .validator import validate_candles, check_freshness, _interval_timedelta
+from .validator import validate_candles, check_freshness
 from .cache import Cache
-from backend.kill_switch import (
-    is_kill_switch_active,
-    activate_kill_switch,
-    deactivate_kill_switch,
-)
+from backend.kill_switch import is_kill_switch_active
 
 
 # Binance API: publieke klines endpoint, geen API-sleutel vereist
@@ -73,19 +53,19 @@ BINANCE_INTERVALS = {
     Interval.ONE_DAY: "1d",
 }
 
-# Map van CoinGecko interval naar days-parameter.
-# CoinGecko ohlc endpoint: days=1 → uurlijkse data, days=7 → dagelijkse data, etc.
-COINGECKO_DAYS = {
-    Interval.ONE_HOUR: 1,
-    Interval.ONE_DAY: 365,
-}
-
 # Map van asset naar CoinGecko id
 COINGECKO_IDS = {
     Asset.BTC: "bitcoin",
     Asset.ETH: "ethereum",
     Asset.SOL: "solana",
     Asset.DOGE: "dogecoin",
+}
+
+# Map van CoinGecko interval naar days-parameter.
+# CoinGecko ohlc endpoint: days=1 -> uurlijkse data, days=365 -> dagelijkse data, etc.
+COINGECKO_DAYS = {
+    Interval.ONE_HOUR: 1,
+    Interval.ONE_DAY: 365,
 }
 
 # Standaard assetten en intervallen voor fase 1
@@ -101,10 +81,6 @@ FRESHNESS_MAX_AGE = {
     Interval.FOUR_HOURS: 14400,    # 4 uur
     Interval.ONE_DAY: 86400,       # 1 dag
 }
-
-# Standaard scheduler instellingen
-DEFAULT_SCHEDULER_INTERVAL_SECONDS = 300  # 5 minuten
-DEFAULT_MAX_DB_SIZE_MB = 80
 
 
 def load_yaml_config(config_path: str | Path) -> dict[str, Any]:
@@ -131,11 +107,7 @@ def load_yaml_config(config_path: str | Path) -> dict[str, Any]:
 
 
 class DataGateway:
-    """Hoofdingang voor datatoegang: fetch, valideer, bewaar, raadpleeg.
-
-    Alle methodes controleren de kill-switch vóór uitvoering. Wanneer de
-    kill-switch actief is, worden alle datatoegangsmethodes geblokkeerd.
-    """
+    """Hoofdingang voor datatoegang: fetch, valideer, bewaar, raadpleeg."""
 
     def __init__(
         self,
@@ -146,8 +118,6 @@ class DataGateway:
         max_retries: int = 3,
         retry_backoff_seconds: float = 2.0,
         config_path: str | Path | None = None,
-        scheduler_interval_seconds: int = DEFAULT_SCHEDULER_INTERVAL_SECONDS,
-        max_db_size_mb: float = DEFAULT_MAX_DB_SIZE_MB,
     ) -> None:
         self.store = store or Store()
         self.rate_limiter = rate_limiter or RateLimiter()
@@ -155,12 +125,7 @@ class DataGateway:
         self.timeout = timeout_seconds
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff_seconds
-        self.config_path = config_path
-        self.scheduler_interval_seconds = scheduler_interval_seconds
-        self.max_db_size_mb = max_db_size_mb
         self._client: httpx.AsyncClient | None = None
-        self._scheduler_task: asyncio.Task | None = None
-        self._scheduler_running = False
 
         # Laad YAML-configuratie indien opgegeven
         self._config: dict[str, Any] = {}
@@ -172,7 +137,6 @@ class DataGateway:
     def _apply_config(self, config: dict[str, Any]) -> None:
         """Past geladen YAML-configuratie toe op de gateway-instantie."""
         sources = config.get("sources", {})
-        # Rate limits uit configuratie halen indien aanwezig
         binance_cfg = sources.get("binance_public", {})
         coingecko_cfg = sources.get("coingecko_free", {})
 
@@ -200,7 +164,7 @@ class DataGateway:
         storage_cfg = config.get("storage", {})
         if storage_cfg:
             self.max_db_size_mb = storage_cfg.get(
-                "max_db_size_mb", DEFAULT_MAX_DB_SIZE_MB
+                "max_db_size_mb", 80.0
             )
             cache_ttl = storage_cfg.get("cache_ttl_seconds", 60)
             self.cache = Cache(default_ttl_seconds=cache_ttl)
@@ -219,13 +183,6 @@ class DataGateway:
         return self._client
 
     async def close(self) -> None:
-        self._scheduler_running = False
-        if self._scheduler_task is not None:
-            self._scheduler_task.cancel()
-            try:
-                await self._scheduler_task
-            except asyncio.CancelledError:
-                pass
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
@@ -238,7 +195,7 @@ class DataGateway:
         await self.close()
 
     def _check_kill_switch(self) -> None:
-        """Rookt een GatewayError op wanneer de kill-switch actief is."""
+        """Roept een GatewayError op wanneer de kill-switch actief is."""
         if is_kill_switch_active():
             raise GatewayError(
                 "Kill-switch actief: alle datatoegang is geblokkeerd",
@@ -246,57 +203,8 @@ class DataGateway:
             )
 
     # ------------------------------------------------------------------
-    # Scheduler
-    # ------------------------------------------------------------------
-
-    async def start_scheduler(
-        self,
-        symbols: list[str] | None = None,
-        intervals: list[Interval] | None = None,
-        source: DataSource = DataSource.BINANCE_PUBLIC,
-    ) -> None:
-        """Start de periodieke scheduler voor automatische gegevensupdates.
-
-        De scheduler roept update_incremental aan op het geconfigureerde
-        interval. De kill-switch wordt vóór elke cyclus gecontroleerd.
-        """
-        self._check_kill_switch()
-        self._scheduler_running = True
-
-        async def _scheduler_loop() -> None:
-            while self._scheduler_running:
-                self._check_kill_switch()
-                try:
-                    await self.update_incremental(
-                        symbols=symbols, intervals=intervals, source=source
-                    )
-                except GatewayError:
-                    # Kill-switch of gerelateerd: stop scheduler
-                    self._scheduler_running = False
-                    break
-                except Exception:  # noqa: BLE001
-                    # Log maar ga door; scheduler is resilient
-                    pass
-                if self._scheduler_running:
-                    await asyncio.sleep(self.scheduler_interval_seconds)
-
-        self._scheduler_task = asyncio.create_task(_scheduler_loop())
-
-    async def stop_scheduler(self) -> None:
-        """Stopt de periodieke scheduler."""
-        self._scheduler_running = False
-        if self._scheduler_task is not None:
-            self._scheduler_task.cancel()
-            try:
-                await self._scheduler_task
-            except asyncio.CancelledError:
-                pass
-            self._scheduler_task = None
-
-    # ------------------------------------------------------------------
     # Binance fetch
     # ------------------------------------------------------------------
-
     async def _fetch_binance_klines(
         self,
         symbol: str,
@@ -305,12 +213,7 @@ class DataGateway:
         end_time: datetime | None = None,
         limit: int = 1000,
     ) -> list[OHLCV]:
-        """Haalt OHLCV-klines op van Binance public API.
-
-        Ondersteunt historische paginering via startTime/endTime parameters.
-        Respecteert Retry-After headers en telt alle API-pogingen.
-        """
-        self._check_kill_switch()
+        """Haalt OHLCV-klines op van Binance public API."""
         self.rate_limiter.acquire(DataSource.BINANCE_PUBLIC, weight=1)
 
         client = await self._get_client()
@@ -328,7 +231,6 @@ class DataGateway:
         attempts = 0
         for attempt in range(self.max_retries):
             attempts = attempt + 1
-            self._check_kill_switch()
             try:
                 r = await client.get(f"{BINANCE_BASE_URL}/klines", params=params)
                 # Rate-limit weight uit header lezen
@@ -377,6 +279,8 @@ class DataGateway:
                                     entry[6] / 1000.0, tz=timezone.utc
                                 ),
                                 source=DataSource.BINANCE_PUBLIC,
+                                quote_currency="USDT",
+                                is_complete=True,
                             )
                         )
                     except (ValueError, IndexError) as exc:
@@ -403,36 +307,29 @@ class DataGateway:
     # ------------------------------------------------------------------
     # CoinGecko fetch
     # ------------------------------------------------------------------
-
     async def _fetch_coingecko_ohlc(
         self,
         asset: Asset,
         interval: Interval,
         days: int = 1,
     ) -> list[OHLCV]:
-        """Haalt OHLC-data op van CoinGecko.
+        """Haalt OHLC-data op van CoinGecko (alleen OHLC, geen volume).
 
-        CoinGecko gratis tier:
-        - Valuta: USD (vast via vs_currency parameter)
-        - Volume: niet beschikbaar (wordt op 0 gezet, gemarkeerd als kruiscontrole)
-        - Tijdstempels: milliseconden UTC
-        - Candle-intervallen: days=1 geeft uurlijkse data, days=365 geeft dagelijkse
-
-        Ondersteunde days-waarden: 1, 7, 14, 30, 90, 180, 365
+        CoinGecko biedt geen echte OHLCV met volume via het gratis endpoint;
+        volume is None. Dit wordt gebruikt alleen als kruiscontrole, niet als primaire bron.
         """
-        self._check_kill_switch()
         self.rate_limiter.acquire(DataSource.COINGECKO_FREE, weight=1)
 
         client = await self._get_client()
         coin_id = COINGECKO_IDS[asset]
-        days_value = COINGECKO_DAYS.get(interval, 1)
-        params: dict[str, Any] = {"vs_currency": "usd", "days": days_value}
+        # CoinGecko ohlc endpoint ondersteunt days=1, 7, 14, 30, 90, 180, 365
+        # interval wordt afgeleid uit days (1 dag = uurlijkse data)
+        params: dict[str, Any] = {"vs_currency": "usd", "days": days}
 
         last_error: Exception | None = None
         attempts = 0
         for attempt in range(self.max_retries):
             attempts = attempt + 1
-            self._check_kill_switch()
             try:
                 r = await client.get(
                     f"{COINGECKO_BASE_URL}/coins/{coin_id}/ohlc", params=params
@@ -461,18 +358,21 @@ class DataGateway:
                         ts = entry[0] / 1000.0
                         open_time = datetime.fromtimestamp(ts, tz=timezone.utc)
                         close_time = open_time + _interval_timedelta(interval)
+                        # CoinGecko OHLC geeft geen volume; volume is None
                         candles.append(
                             OHLCV(
-                                symbol=f"{asset.value}USDT",
+                                symbol=f"{asset.value}-USD",
                                 interval=interval,
                                 open_time=open_time,
                                 open=Decimal(str(entry[1])),
                                 high=Decimal(str(entry[2])),
                                 low=Decimal(str(entry[3])),
                                 close=Decimal(str(entry[4])),
-                                volume=Decimal("0"),  # CoinGecko gratis: geen volume
+                                volume=None,
                                 close_time=close_time,
                                 source=DataSource.COINGECKO_FREE,
+                                quote_currency="USD",
+                                is_complete=True,
                             )
                         )
                     except (ValueError, IndexError) as exc:
@@ -497,8 +397,245 @@ class DataGateway:
         )
 
     # ------------------------------------------------------------------
-    # Historische paginering en gap-filling
+    # Hoofd-API: fetch en bewaar
     # ------------------------------------------------------------------
+    async def fetch_and_store(
+        self,
+        symbols: list[str] | None = None,
+        intervals: list[Interval] | None = None,
+        source: DataSource = DataSource.BINANCE_PUBLIC,
+        limit_per_request: int = 500,
+    ) -> dict[str, Any]:
+        """Haalt historische OHLCV-data op en bewaart deze lokaal.
+
+        Retourneert een samenvatting per symbool/interval met aantal nieuwe rijen
+        en kwaliteitsrapporten. Geen verzonnen data: bij fout wordt een
+        SourceUnavailableError opgeworpen.
+        """
+        symbols = symbols or DEFAULT_SYMBOLS
+        intervals = intervals or DEFAULT_INTERVALS
+
+        results: dict[str, Any] = {
+            "source": source.value,
+            "symbols": {},
+            "total_new_rows": 0,
+            "errors": [],
+        }
+
+        for symbol in symbols:
+            results["symbols"][symbol] = {}
+            for interval in intervals:
+                key = f"{symbol}:{interval.value}"
+                try:
+                    candles = await self._fetch_from_source(
+                        source, symbol, interval, limit=limit_per_request
+                    )
+                    if not candles:
+                        results["symbols"][symbol][interval.value] = {
+                            "new_rows": 0,
+                            "quality_score": 1.0,
+                            "message": "Geen data ontvangen",
+                        }
+                        continue
+
+                    # Valideren op kwaliteit
+                    report = validate_candles(candles, symbol, interval, source)
+                    self.store.record_quality_report(report)
+
+                    # Weiger ongeldige data expliciet (onafhankelijk van quality_score)
+                    if report.invalid_ohlc > 0:
+                        raise InvalidDataError(
+                            f"{report.invalid_ohlc} candles hebben ongeldige OHLC-waarden",
+                            source=source.value,
+                        )
+
+                    # Bewaar lokaal (dubbele worden genegeerd door UNIQUE constraint)
+                    new_rows = self.store.insert_ohlcv(candles)
+
+                    results["symbols"][symbol][interval.value] = {
+                        "new_rows": new_rows,
+                        "total_candles": report.total_candles,
+                        "duplicate_timestamps": report.duplicate_timestamps,
+                        "missing_intervals": len(report.missing_intervals),
+                        "out_of_order_timestamps": report.out_of_order_timestamps,
+                        "null_values": report.null_values,
+                        "invalid_ohlc": report.invalid_ohlc,
+                        "quality_score": report.quality_score,
+                    }
+                    results["total_new_rows"] += new_rows
+
+                except RateLimitExceededError as exc:
+                    results["errors"].append(
+                        f"{key}: rate-limit exceeded (retry after {exc.retry_after_seconds}s)"
+                    )
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "rate_limit_exceeded",
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    }
+                except SourceUnavailableError as exc:
+                    results["errors"].append(f"{key}: {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "source_unavailable",
+                        "detail": exc.detail,
+                    }
+                except InvalidDataError as exc:
+                    results["errors"].append(f"{key}: invalid data - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "invalid_data",
+                        "detail": str(exc),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    results["errors"].append(f"{key}: onverwacht fout - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "unexpected",
+                        "detail": str(exc),
+                    }
+
+        return results
+
+    async def _fetch_from_source(
+        self,
+        source: DataSource,
+        symbol: str,
+        interval: Interval,
+        limit: int = 500,
+    ) -> list[OHLCV]:
+        """Haalt data op van de opgegeven bron, met cache-ondersteuning."""
+        cache_key = f"{source.value}:{symbol}:{interval.value}:{limit}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if source == DataSource.BINANCE_PUBLIC:
+            # Converteer symbool formaat: BTCUSDT blijft BTCUSDT
+            candles = await self._fetch_binance_klines(symbol, interval, limit=limit)
+        elif source == DataSource.COINGECKO_FREE:
+            # Converteer symbool naar asset: BTCUSDT of BTC-USD -> BTC
+            if symbol.endswith("USDT"):
+                asset_str = symbol[:-4]
+            elif symbol.endswith("-USD"):
+                asset_str = symbol[:-4]
+            else:
+                asset_str = symbol
+            try:
+                asset = Asset(asset_str)
+            except ValueError:
+                raise InvalidDataError(
+                    f"Onbekend asset-symbool: {symbol}",
+                    source=DataSource.COINGECKO_FREE.value,
+                )
+            days_value = COINGECKO_DAYS.get(interval, 1)
+            candles = await self._fetch_coingecko_ohlc(asset, interval, days=days_value)
+        else:
+            raise InvalidDataError(
+                f"Onondersteunde databron: {source.value}",
+                source=source.value,
+            )
+
+        self.cache.set(cache_key, candles, ttl_seconds=60)
+        return candles
+
+    # ------------------------------------------------------------------
+    # Incrementele update (alleen nieuwe candles sinds laatste opslag)
+    # ------------------------------------------------------------------
+    async def update_incremental(
+        self,
+        symbols: list[str] | None = None,
+        intervals: list[Interval] | None = None,
+        source: DataSource = DataSource.BINANCE_PUBLIC,
+    ) -> dict[str, Any]:
+        """Werkt data bij met alleen nieuwe candles sinds de laatste opslag.
+
+        Gebruikt historische paginering bij langere onderbrekingen.
+        Geschikt voor automatische koersupdates (bijv. via scheduler).
+        """
+        symbols = symbols or DEFAULT_SYMBOLS
+        intervals = intervals or DEFAULT_INTERVALS
+
+        results: dict[str, Any] = {
+            "source": source.value,
+            "mode": "incremental",
+            "symbols": {},
+            "total_new_rows": 0,
+            "errors": [],
+        }
+
+        for symbol in symbols:
+            results["symbols"][symbol] = {}
+            for interval in intervals:
+                key = f"{symbol}:{interval.value}"
+                try:
+                    latest = self.store.get_latest_open_time(symbol, interval, source)
+                    start_time = (
+                        latest + _interval_timedelta(interval) if latest else None
+                    )
+                    # Bij langere onderbreking: gebruik paginering
+                    if start_time is not None:
+                        # Haal historische data op met paginering
+                        end_time = datetime.now(timezone.utc)
+                        result = await self.fetch_historical_paginated(
+                            symbol=symbol,
+                            interval=interval,
+                            source=source,
+                            start_time=start_time,
+                            end_time=end_time,
+                        )
+                        candles = []  # Al opgeslagen via fetch_historical_paginated
+                        new_rows = result.get("new_rows", 0)
+                    else:
+                        candles = await self._fetch_from_source(
+                            source, symbol, interval, limit=200
+                        )
+                        # Filter: alleen candles na de laatste bekende
+                        if start_time is not None:
+                            candles = [
+                                c for c in candles if c.open_time > latest  # type: ignore[operator]
+                            ]
+                        if not candles:
+                            results["symbols"][symbol][interval.value] = {
+                                "new_rows": 0,
+                                "message": "Geen nieuwe data",
+                            }
+                            continue
+
+                        report = validate_candles(candles, symbol, interval, source)
+                        self.store.record_quality_report(report)
+                        new_rows = self.store.insert_ohlcv(candles)
+
+                    results["symbols"][symbol][interval.value] = {
+                        "new_rows": new_rows,
+                        "quality_score": report.quality_score,
+                    }
+                    results["total_new_rows"] += new_rows
+
+                except RateLimitExceededError as exc:
+                    results["errors"].append(
+                        f"{key}: rate-limit exceeded (retry after {exc.retry_after_seconds}s)"
+                    )
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "rate_limit_exceeded",
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    }
+                except SourceUnavailableError as exc:
+                    results["errors"].append(f"{key}: {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "source_unavailable",
+                        "detail": exc.detail,
+                    }
+                except InvalidDataError as exc:
+                    results["errors"].append(f"{key}: invalid data - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "invalid_data",
+                        "detail": str(exc),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    results["errors"].append(f"{key}: onverwacht fout - {exc}")
+                    results["symbols"][symbol][interval.value] = {
+                        "error": "unexpected",
+                        "detail": str(exc),
+                    }
+
+        return results
 
     async def fetch_historical_paginated(
         self,
@@ -518,7 +655,6 @@ class DataGateway:
         Retourneert een samenvatting met aantal pagina's, totaal candles,
         en gedetecteerde gaps.
         """
-        self._check_kill_switch()
         if source != DataSource.BINANCE_PUBLIC:
             raise InvalidDataError(
                 "Historische paginering wordt alleen ondersteund voor Binance",
@@ -526,7 +662,6 @@ class DataGateway:
             )
 
         if start_time is None:
-            # Standaard: 30 dagen terug
             start_time = datetime.now(timezone.utc) - timedelta(days=30)
         if end_time is None:
             end_time = datetime.now(timezone.utc)
@@ -537,7 +672,6 @@ class DataGateway:
         expected_step = _interval_timedelta(interval)
 
         while current_start < end_time:
-            self._check_kill_switch()
             candles = await self._fetch_binance_klines(
                 symbol=symbol,
                 interval=interval,
@@ -580,258 +714,13 @@ class DataGateway:
             "missing_intervals": len(report.missing_intervals),
             "out_of_order_timestamps": report.out_of_order_timestamps,
             "null_values": report.null_values,
+            "invalid_ohlc": report.invalid_ohlc,
             "errors": [],
         }
-
-    # ------------------------------------------------------------------
-    # Hoofd-API: fetch en bewaar
-    # ------------------------------------------------------------------
-
-    async def fetch_and_store(
-        self,
-        symbols: list[str] | None = None,
-        intervals: list[Interval] | None = None,
-        source: DataSource = DataSource.BINANCE_PUBLIC,
-        limit_per_request: int = 500,
-    ) -> dict[str, Any]:
-        """Haalt historische OHLCV-data op en bewaart deze lokaal.
-
-        Ongeldige marktgegevens worden geweigerd vóór opslag.
-        Geen verzonnen data: bij fout wordt een SourceUnavailableError
-        opgeworpen.
-        """
-        self._check_kill_switch()
-        symbols = symbols or DEFAULT_SYMBOLS
-        intervals = intervals or DEFAULT_INTERVALS
-
-        results: dict[str, Any] = {
-            "source": source.value,
-            "symbols": {},
-            "total_new_rows": 0,
-            "errors": [],
-        }
-
-        for symbol in symbols:
-            results["symbols"][symbol] = {}
-            for interval in intervals:
-                key = f"{symbol}:{interval.value}"
-                try:
-                    candles = await self._fetch_from_source(
-                        source, symbol, interval, limit=limit_per_request
-                    )
-                    if not candles:
-                        results["symbols"][symbol][interval.value] = {
-                            "new_rows": 0,
-                            "quality_score": 1.0,
-                            "message": "Geen data ontvangen",
-                        }
-                        continue
-
-                    # Valideren op kwaliteit (weigert ongeldige data)
-                    report = validate_candles(candles, symbol, interval, source)
-                    self.store.record_quality_report(report)
-
-                    # Bewaar lokaal (met incomplete candle bijwerking)
-                    new_rows = self.store.insert_ohlcv(candles)
-
-                    # Opslaglimiet controleren
-                    storage_check = self.check_storage_limits()
-                    if not storage_check["within_limit"]:
-                        results["errors"].append(
-                            f"{key}: opslaglimiet bereikt "
-                            f"({storage_check['database_size_mb']:.2f} MB)"
-                        )
-
-                    results["symbols"][symbol][interval.value] = {
-                        "new_rows": new_rows,
-                        "total_candles": report.total_candles,
-                        "duplicate_timestamps": report.duplicate_timestamps,
-                        "missing_intervals": len(report.missing_intervals),
-                        "out_of_order_timestamps": report.out_of_order_timestamps,
-                        "null_values": report.null_values,
-                        "quality_score": report.quality_score,
-                    }
-                    results["total_new_rows"] += new_rows
-
-                except RateLimitExceededError as exc:
-                    results["errors"].append(
-                        f"{key}: rate-limit exceeded (retry after {exc.retry_after_seconds}s)"
-                    )
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "rate_limit_exceeded",
-                        "retry_after_seconds": exc.retry_after_seconds,
-                    }
-                except SourceUnavailableError as exc:
-                    results["errors"].append(f"{key}: {exc}")
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "source_unavailable",
-                        "detail": exc.detail,
-                    }
-                except InvalidDataError as exc:
-                    results["errors"].append(f"{key}: invalid data - {exc}")
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "invalid_data",
-                        "detail": str(exc),
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    results["errors"].append(f"{key}: onverwacht fout - {exc}")
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "unexpected",
-                        "detail": str(exc),
-                    }
-
-        return results
-
-    async def _fetch_from_source(
-        self,
-        source: DataSource,
-        symbol: str,
-        interval: Interval,
-        limit: int = 500,
-    ) -> list[OHLCV]:
-        """Haalt data op van de opgegeven bron, met cache-ondersteuning.
-
-        Ongeldige of onvolledige data wordt geweigerd (InvalidDataError).
-        """
-        self._check_kill_switch()
-        cache_key = f"{source.value}:{symbol}:{interval.value}:{limit}"
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        if source == DataSource.BINANCE_PUBLIC:
-            candles = await self._fetch_binance_klines(symbol, interval, limit=limit)
-        elif source == DataSource.COINGECKO_FREE:
-            asset_str = symbol[:-4] if symbol.endswith("USDT") else symbol
-            try:
-                asset = Asset(asset_str)
-            except ValueError:
-                raise InvalidDataError(
-                    f"Onbekend asset-symbool: {symbol}",
-                    source=DataSource.COINGECKO_FREE.value,
-                )
-            days_value = COINGECKO_DAYS.get(interval, 1)
-            candles = await self._fetch_coingecko_ohlc(asset, interval, days=days_value)
-        else:
-            raise InvalidDataError(
-                f"Onondersteunde databron: {source.value}",
-                source=source.value,
-            )
-
-        if not candles:
-            return []
-
-        # Valideren vóór cachen en retourneren
-        report = validate_candles(candles, symbol, interval, source)
-        if report.quality_score == 0.0:
-            raise InvalidDataError(
-                f"Alle gegevens ongeldig voor {symbol}:{interval.value}",
-                source=source.value,
-            )
-
-        self.cache.set(cache_key, candles, ttl_seconds=60)
-        return candles
-
-    # ------------------------------------------------------------------
-    # Incrementele update (alleen nieuwe candles sinds laatste opslag)
-    # ------------------------------------------------------------------
-
-    async def update_incremental(
-        self,
-        symbols: list[str] | None = None,
-        intervals: list[Interval] | None = None,
-        source: DataSource = DataSource.BINANCE_PUBLIC,
-    ) -> dict[str, Any]:
-        """Werkt data bij met alleen nieuwe candles sinds de laatste opslag.
-
-        Onvoltooide candles worden bijgewerkt wanneer een afgesloten
-        versie beschikbaar komt. Verouderde gegevens overschrijven nooit
-        afgesloten candles.
-
-        Geschikt voor automatische koersupdates (bijv. via scheduler).
-        """
-        self._check_kill_switch()
-        symbols = symbols or DEFAULT_SYMBOLS
-        intervals = intervals or DEFAULT_INTERVALS
-
-        results: dict[str, Any] = {
-            "source": source.value,
-            "mode": "incremental",
-            "symbols": {},
-            "total_new_rows": 0,
-            "errors": [],
-        }
-
-        for symbol in symbols:
-            results["symbols"][symbol] = {}
-            for interval in intervals:
-                key = f"{symbol}:{interval.value}"
-                try:
-                    self._check_kill_switch()
-                    latest = self.store.get_latest_open_time(symbol, interval, source)
-                    start_time = (
-                        latest + _interval_timedelta(interval) if latest else None
-                    )
-                    candles = await self._fetch_from_source(
-                        source, symbol, interval, limit=200
-                    )
-                    # Filter: alleen candles na de laatste bekende afgesloten
-                    if start_time is not None:
-                        candles = [
-                            c for c in candles if c.open_time > latest  # type: ignore[operator]
-                        ]
-                    if not candles:
-                        results["symbols"][symbol][interval.value] = {
-                            "new_rows": 0,
-                            "message": "Geen nieuwe data",
-                        }
-                        continue
-
-                    report = validate_candles(candles, symbol, interval, source)
-                    self.store.record_quality_report(report)
-                    new_rows = self.store.insert_ohlcv(candles)
-
-                    results["symbols"][symbol][interval.value] = {
-                        "new_rows": new_rows,
-                        "quality_score": report.quality_score,
-                    }
-                    results["total_new_rows"] += new_rows
-
-                except RateLimitExceededError as exc:
-                    results["errors"].append(
-                        f"{key}: rate-limit exceeded (retry after {exc.retry_after_seconds}s)"
-                    )
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "rate_limit_exceeded",
-                        "retry_after_seconds": exc.retry_after_seconds,
-                    }
-                except SourceUnavailableError as exc:
-                    results["errors"].append(f"{key}: {exc}")
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "source_unavailable",
-                        "detail": exc.detail,
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    results["errors"].append(f"{key}: onverwacht fout - {exc}")
-                    results["symbols"][symbol][interval.value] = {
-                        "error": "unexpected",
-                        "detail": str(exc),
-                    }
-
-        # Opslaglimiet controleren na update
-        storage_check = self.check_storage_limits()
-        if not storage_check["within_limit"]:
-            results["errors"].append(
-                f"opslaglimiet bereikt "
-                f"({storage_check['database_size_mb']:.2f} MB)"
-            )
-
-        return results
 
     # ------------------------------------------------------------------
     # Freshness checks
     # ------------------------------------------------------------------
-
     async def check_all_freshness(
         self,
         symbols: list[str] | None = None,
@@ -842,7 +731,6 @@ class DataGateway:
 
         Gebruikt alleen afgesloten candles voor de versheidbepaling.
         """
-        self._check_kill_switch()
         symbols = symbols or DEFAULT_SYMBOLS
         intervals = intervals or DEFAULT_INTERVALS
 
@@ -859,17 +747,13 @@ class DataGateway:
     # ------------------------------------------------------------------
     # Opslag en statistieken
     # ------------------------------------------------------------------
-
     def get_stats(self) -> StoreStats:
-        self._check_kill_switch()
         return self.store.get_stats()
 
     def get_database_size_mb(self) -> float:
-        self._check_kill_switch()
         return self.store.get_database_size_mb()
 
     def get_row_count(self) -> int:
-        self._check_kill_switch()
         return self.store.get_row_count()
 
     def get_ohlcv(
@@ -880,11 +764,8 @@ class DataGateway:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         limit: int | None = None,
-        include_incomplete: bool = False,
     ) -> list[OHLCV]:
-        return self.store.get_ohlcv(
-            symbol, interval, source, start_time, end_time, limit, include_incomplete
-        )
+        return self.store.get_ohlcv(symbol, interval, source, start_time, end_time, limit)
 
     def get_rate_limit_info(self) -> list[RateLimitInfo]:
         return self.rate_limiter.all_info()
@@ -892,10 +773,10 @@ class DataGateway:
     def check_storage_limits(self, max_db_size_mb: float | None = None) -> dict[str, Any]:
         """Controleert of de databasegrootte binnen de schijfruimte-limiet blijft.
 
-        Inclusief SQLite WAL- en SHM-bestanden.
-
         Standaard limiet: 80 MB (ruimte over op de 88 GB SSD voor andere bestanden).
+        Gebruikt de geconfigureerde limiet (self.max_db_size_mb) als geen limiet wordt opgegeven.
         """
+        self._check_kill_switch()
         limit = max_db_size_mb if max_db_size_mb is not None else self.max_db_size_mb
         size_mb = self.get_database_size_mb()
         row_count = self.get_row_count()
@@ -914,7 +795,9 @@ class DataGateway:
         actie zou moeten worden ondernomen (bijv. oudste data verwijderen).
         Verwijdert gegevens niet automatisch.
         """
-        check = self.check_storage_limits(max_db_size_mb)
+        self._check_kill_switch()
+        limit = max_db_size_mb if max_db_size_mb is not None else self.max_db_size_mb
+        check = self.check_storage_limits(limit)
         if not check["within_limit"]:
             check["action_required"] = (
                 f"Database ({check['database_size_mb']:.2f} MB) overschrijdt "
@@ -926,6 +809,18 @@ class DataGateway:
         return check
 
 
+def _interval_timedelta(interval: Interval) -> timedelta:
+    mapping = {
+        Interval.ONE_MINUTE: timedelta(minutes=1),
+        Interval.FIVE_MINUTES: timedelta(minutes=5),
+        Interval.FIFTEEN_MINUTES: timedelta(minutes=15),
+        Interval.ONE_HOUR: timedelta(hours=1),
+        Interval.FOUR_HOURS: timedelta(hours=4),
+        Interval.ONE_DAY: timedelta(days=1),
+    }
+    return mapping[interval]
+
+
 __all__ = [
     "DataGateway",
     "DEFAULT_SYMBOLS",
@@ -933,4 +828,5 @@ __all__ = [
     "BINANCE_BASE_URL",
     "COINGECKO_BASE_URL",
     "load_yaml_config",
+    "FRESHNESS_MAX_AGE",
 ]

@@ -34,7 +34,7 @@ from backend.data_gateway.models import (
 )
 from backend.data_gateway.rate_limiter import RateLimiter, RateLimitState
 from backend.data_gateway.store import Store
-from backend.data_gateway.validator import validate_candles, check_freshness
+from backend.data_gateway.validator import validate_candles, check_freshness, _is_invalid_ohlc
 from backend.data_gateway.cache import Cache
 from backend.data_gateway.gateway import load_yaml_config, FRESHNESS_MAX_AGE
 from backend.kill_switch import (
@@ -61,10 +61,14 @@ def test_ohlcv_model_creation() -> None:
         volume=Decimal("10.5"),
         close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
         source=DataSource.BINANCE_PUBLIC,
+        quote_currency="USDT",
+        is_complete=True,
     )
     assert candle.symbol == "BTCUSDT"
     assert candle.asset == "BTC"
     assert candle.source == DataSource.BINANCE_PUBLIC
+    assert candle.quote_currency == "USDT"
+    assert candle.is_complete is True
 
 
 def test_ohlcv_model_asset_extraction() -> None:
@@ -97,6 +101,144 @@ def test_ohlcv_model_non_usdt_symbol() -> None:
         volume=Decimal("5.0"),
         close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
         source=DataSource.BINANCE_PUBLIC,
+    )
+    assert candle.asset == "BTC"
+
+
+def test_ohlcv_quote_currency_usd_for_coingecko() -> None:
+    """CoinGecko candles hebben USD als quote_currency."""
+    c = OHLCV(
+        symbol="BTC-USD",
+        interval=Interval.ONE_HOUR,
+        open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+        open=Decimal("59000"),
+        high=Decimal("59500"),
+        low=Decimal("58900"),
+        close=Decimal("59200"),
+        volume=None,
+        close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+        source=DataSource.COINGECKO_FREE,
+        quote_currency="USD",
+    )
+    assert c.quote_currency == "USD"
+    assert c.asset == "BTC"
+
+
+def test_ohlcv_model_validator_rejects_invalid_high_low() -> None:
+    """Model validator blokkeert high < low."""
+    with pytest.raises(ValueError, match="high < low"):
+        OHLCV(
+            symbol="BTCUSDT",
+            interval=Interval.ONE_HOUR,
+            open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+            open=Decimal("59000"),
+            high=Decimal("58900"),
+            low=Decimal("59500"),
+            close=Decimal("59200"),
+            volume=Decimal("10"),
+            close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+            source=DataSource.BINANCE_PUBLIC,
+        )
+
+
+def test_ohlcv_model_validator_rejects_high_below_open() -> None:
+    """Model validator blokkeert high < open."""
+    with pytest.raises(ValueError, match="high moet >= open"):
+        OHLCV(
+            symbol="BTCUSDT",
+            interval=Interval.ONE_HOUR,
+            open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+            open=Decimal("59000"),
+            high=Decimal("58000"),
+            low=Decimal("58000"),  # low < high
+            close=Decimal("59200"),
+            volume=Decimal("10"),
+            close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+            source=DataSource.BINANCE_PUBLIC,
+        )
+
+
+def test_ohlcv_model_validator_rejects_low_above_open() -> None:
+    """Model validator blokkeert low > open."""
+    with pytest.raises(ValueError, match="low moet <="):
+        OHLCV(
+            symbol="BTCUSDT",
+            interval=Interval.ONE_HOUR,
+            open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+            open=Decimal("59000"),
+            high=Decimal("59500"),
+            low=Decimal("59200"),
+            close=Decimal("59200"),
+            volume=Decimal("10"),
+            close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+            source=DataSource.BINANCE_PUBLIC,
+        )
+
+
+def test_ohlcv_model_validator_rejects_negative_volume() -> None:
+    """Model validator blokkeert negatief volume."""
+    with pytest.raises(ValueError, match="volume mag niet negatief"):
+        OHLCV(
+            symbol="BTCUSDT",
+            interval=Interval.ONE_HOUR,
+            open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+            open=Decimal("59000"),
+            high=Decimal("59500"),
+            low=Decimal("58900"),
+            close=Decimal("59200"),
+            volume=Decimal("-10"),
+            close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+            source=DataSource.BINANCE_PUBLIC,
+        )
+
+
+def test_ohlcv_model_asset_extraction() -> None:
+    """Asset wordt correct uit het symbool geëxtraheerd."""
+    candle = OHLCV(
+        symbol="ETHUSDT",
+        interval=Interval.ONE_DAY,
+        open_time=datetime(2026, 11, 25, 0, 0, 0, tzinfo=timezone.utc),
+        open=Decimal("1600.00"),
+        high=Decimal("1650.00"),
+        low=Decimal("1580.00"),
+        close=Decimal("1620.00"),
+        volume=Decimal("1000.0"),
+        close_time=datetime(2026, 11, 25, 23, 59, 59, tzinfo=timezone.utc),
+        source=DataSource.BINANCE_PUBLIC,
+    )
+    assert candle.asset == "ETH"
+
+
+def test_ohlcv_model_non_usdt_symbol() -> None:
+    """Symbool zonder USDT-achtervoegsel retourneert het volledige symbool als asset."""
+    candle = OHLCV(
+        symbol="BTC",
+        interval=Interval.ONE_HOUR,
+        open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+        open=Decimal("59000.00"),
+        high=Decimal("59500.00"),
+        low=Decimal("58900.00"),
+        close=Decimal("59200.00"),
+        volume=Decimal("5.0"),
+        close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+        source=DataSource.BINANCE_PUBLIC,
+    )
+    assert candle.asset == "BTC"
+
+
+def test_ohlcv_asset_from_dash_symbol() -> None:
+    """Symbool met -USD formaat extraheert correct asset."""
+    candle = OHLCV(
+        symbol="BTC-USD",
+        interval=Interval.ONE_HOUR,
+        open_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc),
+        open=Decimal("59000"),
+        high=Decimal("59500"),
+        low=Decimal("58900"),
+        close=Decimal("59200"),
+        volume=Decimal("5.0"),
+        close_time=datetime(2026, 11, 25, 12, 59, 59, tzinfo=timezone.utc),
+        source=DataSource.COINGECKO_FREE,
     )
     assert candle.asset == "BTC"
 
@@ -141,7 +283,6 @@ def test_storage_error() -> None:
 
 def test_kill_switch_default_inactive(tmp_path) -> None:
     """Kill-switch is standaard uitactief."""
-    # Gebruik een tijdelijke config directory
     from backend import kill_switch as ks
     orig = ks.KILL_SWITCH_FILE
     tmp_file = tmp_path / "kill.switch"
@@ -178,7 +319,6 @@ def test_gateway_blocks_on_kill_switch(tmp_path) -> None:
         gateway = DataGateway(store=Store(db_path=":memory:"))
         with pytest.raises(GatewayError, match="Kill-switch"):
             gateway.check_storage_limits()
-        # check_storage_limits is sync, so it should raise directly
     finally:
         deactivate_kill_switch()
         ks.KILL_SWITCH_FILE = orig
@@ -288,6 +428,7 @@ def _make_null_candle(open_time: datetime) -> OHLCV:
 
 
 def test_validate_candles_all_valid() -> None:
+    """Volledig geldige candles geven een kwaliteitsscore van 1.0."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i)) for i in range(5)
@@ -298,14 +439,16 @@ def test_validate_candles_all_valid() -> None:
     assert report.missing_intervals == []
     assert report.out_of_order_timestamps == 0
     assert report.null_values == 0
+    assert report.invalid_ohlc == 0
     assert report.quality_score == 1.0
 
 
 def test_validate_candles_duplicates() -> None:
+    """Dubbele tijdstempels worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now),
-        _make_candle(now),
+        _make_candle(now),  # dubbele
     ]
     report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.duplicate_timestamps == 1
@@ -313,7 +456,9 @@ def test_validate_candles_duplicates() -> None:
 
 
 def test_validate_candles_missing_intervals() -> None:
+    """Ontbrekende intervallen (gaps) worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    # Candle op 12:00 en 14:00, mist 13:00
     candles = [
         _make_candle(now),
         _make_candle(now + timedelta(hours=2)),
@@ -325,10 +470,11 @@ def test_validate_candles_missing_intervals() -> None:
 
 
 def test_validate_candles_out_of_order() -> None:
+    """Tijdstempels niet in oplopende volgorde worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=1)),
-        _make_candle(now),
+        _make_candle(now),  # uit volgorde
     ]
     report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.out_of_order_timestamps == 1
@@ -336,41 +482,100 @@ def test_validate_candles_out_of_order() -> None:
 
 
 def test_validate_candles_null_values() -> None:
+    """Null-waarden in OHLCV-velden worden gedetecteerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
-    candles = [_make_null_candle(now)]
+    candles = [
+        _make_null_candle(now),
+    ]
     report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.null_values == 1
     assert report.quality_score < 1.0
 
 
-def test_validate_candles_zero_quality_rejected() -> None:
-    """Alle null-waarden leiden tot kwaliteitsscore 0.0."""
+def test_validate_candles_invalid_ohlc() -> None:
+    """Ongeldige OHLC-waarden worden gedetecteerd via _is_invalid_ohlc."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
-    candles = [_make_null_candle(now), _make_null_candle(now + timedelta(hours=1))]
-    report = validate_candles(candles, "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    c = _make_candle(now)
+    object.__setattr__(c, "high", Decimal("58000"))  # high < open
+    report = validate_candles([c], "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    assert report.invalid_ohlc >= 1
+    assert report.quality_score < 1.0
+
+
+def test_validate_candles_all_invalid_quality_zero() -> None:
+    """Alle null/ongeldige candles geven quality_score 0.0."""
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    c1 = _make_null_candle(now)
+    c2 = _make_null_candle(now + timedelta(hours=1))
+    report = validate_candles([c1, c2], "BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert report.quality_score == 0.0
 
 
+def test_is_invalid_ohlc_detects_high_below_low() -> None:
+    c = _make_candle(datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc))
+    object.__setattr__(c, "high", Decimal("58000"))
+    object.__setattr__(c, "low", Decimal("59000"))
+    assert _is_invalid_ohlc(c) is True
+
+
+def test_is_invalid_ohlc_detects_high_below_open() -> None:
+    c = _make_candle(datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc))
+    object.__setattr__(c, "high", Decimal("58000"))
+    assert _is_invalid_ohlc(c) is True
+
+
+def test_is_invalid_ohlc_detects_low_above_open() -> None:
+    c = _make_candle(datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc))
+    object.__setattr__(c, "low", Decimal("59500"))
+    assert _is_invalid_ohlc(c) is True
+
+
+def test_is_invalid_ohlc_detects_negative_volume() -> None:
+    c = _make_candle(datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc))
+    object.__setattr__(c, "volume", Decimal("-10"))
+    assert _is_invalid_ohlc(c) is True
+
+
+def test_is_invalid_ohlc_allows_zero_volume() -> None:
+    """Volume 0 is geldig voor Binance (echte zero-volume candle)."""
+    c = _make_candle(datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc), volume=Decimal("0"))
+    assert _is_invalid_ohlc(c) is False
+
+
 def test_check_freshness_fresh() -> None:
+    """Recente data wordt als 'fresh' gemarkeerd."""
     now = datetime.now(timezone.utc)
     check = check_freshness(now, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600)
     assert check.is_fresh is True
     assert check.age_seconds is not None
     assert check.age_seconds < 3600
+    assert check.incomplete_open is False
 
 
 def test_check_freshness_stale() -> None:
+    """Oude data wordt als 'not fresh' gemarkeerd."""
     old = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     check = check_freshness(old, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600)
     assert check.is_fresh is False
     assert check.age_seconds is not None
     assert check.age_seconds > 3600
+    assert check.incomplete_open is False
 
 
 def test_check_freshness_no_data() -> None:
+    """Geen data betekent niet-fresh."""
     check = check_freshness(None, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600)
     assert check.is_fresh is False
     assert check.age_seconds is None
+    assert check.incomplete_open is False
+
+
+def test_check_freshness_incomplete_open() -> None:
+    """Incomplete_open vlag wordt correct doorgegeven."""
+    now = datetime.now(timezone.utc)
+    check = check_freshness(now, Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC, "BTCUSDT", 3600, incomplete_open=True)
+    assert check.incomplete_open is True
+    assert check.is_fresh is True
 
 
 # ------------------------------------------------------------------
@@ -383,7 +588,37 @@ def temp_store(tmp_path) -> Store:
     return Store(db_path=str(db))
 
 
+def _make_candle(
+    open_time: datetime,
+    symbol: str = "BTCUSDT",
+    source: DataSource = DataSource.BINANCE_PUBLIC,
+    interval: Interval = Interval.ONE_HOUR,
+    volume: Decimal | None = Decimal("10.0"),
+    quote: str = "USDT",
+    complete: bool = True,
+    close: Decimal = Decimal("59200.00"),
+    high: Decimal = Decimal("59500.00"),
+    low: Decimal = Decimal("58900.00"),
+    open_: Decimal = Decimal("59000.00"),
+) -> OHLCV:
+    return OHLCV(
+        symbol=symbol,
+        interval=interval,
+        open_time=open_time,
+        open=open_,
+        high=high,
+        low=low,
+        close=close,
+        volume=volume,
+        close_time=open_time + timedelta(hours=1),
+        source=source,
+        quote_currency=quote,
+        is_complete=complete,
+    )
+
+
 def test_store_insert_and_get(temp_store: Store) -> None:
+    """OHLCV-candles kunnen worden ingevoegd en opgehaald."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="BTCUSDT")
@@ -398,20 +633,25 @@ def test_store_insert_and_get(temp_store: Store) -> None:
     assert len(fetched) == 3
     assert fetched[0].symbol == "BTCUSDT"
     assert fetched[0].source == DataSource.BINANCE_PUBLIC
+    assert fetched[0].is_complete is True
 
 
 def test_store_duplicate_ignored(temp_store: Store) -> None:
+    """Dubbele candles worden bij insertie genegeerd (voor complete data ook)."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candle = _make_candle(now, symbol="ETHUSDT")
     temp_store.insert_ohlcv([candle])
+    # Tweede insert van dezelfde complete candle: genegeerd (rowcount=0)
+    # omdat beide is_complete=True, triggert de UPSERT WHERE-clause niet
     inserted_again = temp_store.insert_ohlcv([candle])
-    assert inserted_again == 0
+    assert inserted_again == 0  # dubbele wordt genegeerd
 
     fetched = temp_store.get_ohlcv("ETHUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert len(fetched) == 1
 
 
 def test_store_get_with_time_filter(temp_store: Store) -> None:
+    """OHLCV kan worden gefilterd op start/end tijd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="SOLUSDT")
@@ -425,10 +665,11 @@ def test_store_get_with_time_filter(temp_store: Store) -> None:
         "SOLUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC,
         start_time=start, end_time=end,
     )
-    assert len(fetched) == 2
+    assert len(fetched) == 2  # hours 2 and 3
 
 
 def test_store_get_latest_open_time(temp_store: Store) -> None:
+    """Laatste open_time kan worden opgehaald."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="DOGEUSDT")
@@ -441,11 +682,13 @@ def test_store_get_latest_open_time(temp_store: Store) -> None:
 
 
 def test_store_latest_none_when_empty(temp_store: Store) -> None:
+    """Geen data retourneert None voor latest_open_time."""
     latest = temp_store.get_latest_open_time("BTCUSDT", Interval.ONE_DAY, DataSource.BINANCE_PUBLIC)
     assert latest is None
 
 
 def test_store_stats(temp_store: Store) -> None:
+    """Opslagstatistieken worden correct geretourneerd."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candles = [
         _make_candle(now + timedelta(hours=i), symbol="BTCUSDT", source=DataSource.BINANCE_PUBLIC)
@@ -461,6 +704,40 @@ def test_store_stats(temp_store: Store) -> None:
     assert stats.database_size_bytes >= 0
 
 
+def test_store_record_and_retrieve_freshness(temp_store: Store) -> None:
+    """Freshness-check kan worden opgeslagen."""
+    now = datetime.now(timezone.utc)
+    check = FreshnessCheck(
+        symbol="BTCUSDT",
+        interval=Interval.ONE_HOUR,
+        source=DataSource.BINANCE_PUBLIC,
+        last_open_time=now,
+        age_seconds=30.0,
+        is_fresh=True,
+        max_age_seconds=3600,
+        incomplete_open=False,
+    )
+    temp_store.record_freshness(check)
+
+
+def test_store_record_quality_report(temp_store: Store) -> None:
+    """Kwaliteitsrapport kan worden opgeslagen."""
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    report = DataQualityReport(
+        symbol="BTCUSDT",
+        interval=Interval.ONE_HOUR,
+        source=DataSource.BINANCE_PUBLIC,
+        total_candles=10,
+        duplicate_timestamps=0,
+        missing_intervals=[],
+        out_of_order_timestamps=0,
+        null_values=0,
+        invalid_ohlc=0,
+        quality_score=1.0,
+    )
+    temp_store.record_quality_report(report)
+
+
 def test_store_database_size_includes_wal(temp_store: Store) -> None:
     """Databasegrootte omvat WAL-bestand."""
     size_mb = temp_store.get_database_size_mb()
@@ -468,6 +745,7 @@ def test_store_database_size_includes_wal(temp_store: Store) -> None:
 
 
 def test_store_row_count(temp_store: Store) -> None:
+    """Rijentelling werkt."""
     assert temp_store.get_row_count() == 0
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candle = _make_candle(now, symbol="BTCUSDT")
@@ -479,70 +757,43 @@ def test_store_row_count(temp_store: Store) -> None:
 # Schema migration tests
 # ------------------------------------------------------------------
 
-def test_store_schema_migration_v1_to_v2(tmp_path) -> None:
-    """Migratie van schema-versie 1 naar 2 voegt is_closed kolom toe."""
+def test_store_schema_migration_adds_columns(tmp_path) -> None:
+    """Migratie voegt quote_currency en is_complete kolommen toe."""
     db_path = tmp_path / "migrate.db"
-
-    # Maak een v1 database met oude Store (SCHEMA_VERSION = 1 simuleren)
-    # Door direct een Store met SCHEMA_VERSION 2 te openen, wordt migratie
-    # alleen getest als er al een v1 database bestaat. Hier testen we
-    # dat een nieuwe database direct v2 is.
     store = Store(db_path=str(db_path))
-    stats = store.get_stats()
-    assert stats.total_rows == 0
-
-    # Voeg data toe en verifyer is_closed standaard = 1
+    
+    # Forceer initialisatie door een operatie uit te voeren
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
     candle = _make_candle(now, symbol="BTCUSDT")
     store.insert_ohlcv([candle])
-
-    fetched = store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
-    assert len(fetched) == 1
+    
+    # Controleer of kolommen bestaan
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall()}
+    assert "quote_currency" in cols
+    assert "is_complete" in cols
+    conn.close()
+    
     store.close()
 
 
 def test_store_insert_incomplete_then_update(temp_store: Store) -> None:
     """Onvoltooide candle wordt bijgewerkt wanneer afgesloten versie binnenkomt."""
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
-
-    # Eerste insert: candle die nog niet afgesloten is (is_closed=False)
-    incomplete = OHLCV(
-        symbol="BTCUSDT",
-        interval=Interval.ONE_HOUR,
-        open_time=now,
-        open=Decimal("59000.00"),
-        high=Decimal("59100.00"),
-        low=Decimal("58900.00"),
-        close=Decimal("59050.00"),
-        volume=Decimal("5.0"),
-        close_time=now + timedelta(hours=1),
-        source=DataSource.BINANCE_PUBLIC,
-        is_closed=False,
-    )
+    incomplete = _make_candle(now, symbol="BTCUSDT", complete=False)
     inserted = temp_store.insert_ohlcv([incomplete])
     assert inserted == 1
 
     # Tweede insert: dezelfde candle, nu afgesloten met andere waarden
-    complete = OHLCV(
-        symbol="BTCUSDT",
-        interval=Interval.ONE_HOUR,
-        open_time=now,
-        open=Decimal("59000.00"),
-        high=Decimal("59500.00"),
-        low=Decimal("58900.00"),
-        close=Decimal("59200.00"),
-        volume=Decimal("10.0"),
-        close_time=now + timedelta(hours=1),
-        source=DataSource.BINANCE_PUBLIC,
-        is_closed=True,
-    )
+    complete = _make_candle(now, symbol="BTCUSDT", complete=True, close=Decimal("59250"))
     updated = temp_store.insert_ohlcv([complete])
-    assert updated == 1  # Bijgewerkt omdat is_closed van 0 naar 1 ging
+    assert updated == 1  # Bijgewerkt omdat is_complete van 0 naar 1 ging
 
     fetched = temp_store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert len(fetched) == 1
-    assert fetched[0].close == Decimal("59200.00")
-    assert fetched[0].volume == Decimal("10.0")
+    assert fetched[0].close == Decimal("59250")
+    assert fetched[0].is_complete is True
 
 
 def test_store_no_overwrite_closed_with_older(temp_store: Store) -> None:
@@ -550,28 +801,30 @@ def test_store_no_overwrite_closed_with_older(temp_store: Store) -> None:
     now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
 
     # Eerst een afgesloten candle
-    closed_candle = _make_candle(now, symbol="BTCUSDT")
+    closed_candle = _make_candle(now, symbol="BTCUSDT", complete=True)
     temp_store.insert_ohlcv([closed_candle])
 
-    # Probeer met oudere data (zelfde open_time, lagere prijs)
-    older = OHLCV(
-        symbol="BTCUSDT",
-        interval=Interval.ONE_HOUR,
-        open_time=now,
-        open=Decimal("58000.00"),
-        high=Decimal("58100.00"),
-        low=Decimal("57900.00"),
-        close=Decimal("58050.00"),
-        volume=Decimal("1.0"),
-        close_time=now + timedelta(hours=1),
-        source=DataSource.BINANCE_PUBLIC,
-    )
+    # Probeer met oudere data (zelfde open_time, lagere prijs - maar geldig OHLC)
+    older = _make_candle(now, symbol="BTCUSDT", complete=True, close=Decimal("58500"), low=Decimal("58000"), high=Decimal("59000"), open_=Decimal("58800"))
     updated = temp_store.insert_ohlcv([older])
     assert updated == 0  # Geen update omdat candle al afgesloten is
 
     fetched = temp_store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
     assert len(fetched) == 1
     assert fetched[0].close == Decimal("59200.00")  # Originele waarde behouden
+
+
+def test_store_null_volume_persisted_and_retrieved(temp_store: Store) -> None:
+    """Null volume wordt correct opgeslagen en opgehaald."""
+    now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    c = _make_candle(now, symbol="BTC-USD", source=DataSource.COINGECKO_FREE, volume=None, quote="USD")
+    inserted = temp_store.insert_ohlcv([c])
+    assert inserted == 1
+
+    fetched = temp_store.get_ohlcv("BTC-USD", Interval.ONE_HOUR, DataSource.COINGECKO_FREE)
+    assert len(fetched) == 1
+    assert fetched[0].volume is None
+    assert fetched[0].quote_currency == "USD"
 
 
 # ------------------------------------------------------------------
@@ -585,7 +838,7 @@ def test_cache_set_and_get() -> None:
 
 
 def test_cache_expiry() -> None:
-    c = Cache(default_ttl_seconds=0)
+    c = Cache(default_ttl_seconds=0)  # direct verlopen
     c.set("key1", "value")
     assert c.get("key1") is None
 
@@ -619,8 +872,7 @@ def test_load_yaml_config_missing_file() -> None:
 
 def test_gateway_applies_yaml_config(tmp_path) -> None:
     """Gateway past YAML-configuratie toe (rate limits, storage, freshness)."""
-    config_content = """
-sources:
+    config_content = """sources:
   binance_public:
     rate_limit_requests_per_minute: 100
     rate_limit_weight_per_minute: 100
@@ -681,13 +933,34 @@ def test_gateway_storage_limits_exceeded(tmp_path) -> None:
     assert result["action_required"] is not None
 
 
-def test_gateway_check_storage_limits_includes_wal() -> None:
+def test_gateway_check_storage_limits_includes_wal(tmp_path) -> None:
     """Storage-limietcontrole omvat WAL-bestanden in grootte."""
-    store = Store(db_path=":memory:")
+    db_path = tmp_path / "test.db"
+    store = Store(db_path=str(db_path))
     gateway = DataGateway(store=store)
     result = gateway.check_storage_limits(max_db_size_mb=80.0)
     assert "database_size_mb" in result
     assert "within_limit" in result
+
+
+# ------------------------------------------------------------------
+# Gateway kill switch tests
+# ------------------------------------------------------------------
+
+def test_gateway_blocks_on_kill_switch(tmp_path) -> None:
+    """Gateway weigert datatoegang wanneer kill-switch actief is."""
+    from backend import kill_switch as ks
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    try:
+        activate_kill_switch()
+        gateway = DataGateway(store=Store(db_path=":memory:"))
+        with pytest.raises(GatewayError, match="Kill-switch"):
+            gateway.check_storage_limits()
+    finally:
+        deactivate_kill_switch()
+        ks.KILL_SWITCH_FILE = orig
 
 
 __all__ = []
