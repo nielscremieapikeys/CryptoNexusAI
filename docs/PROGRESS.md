@@ -1,34 +1,33 @@
 # Voortgang
 
-## 25 november 2026 — Fase 1 data (kilo/phase-1-data)
-- Data Gateway & Store geïmplementeerd in `backend/data_gateway/`:
-  - `models.py` — getypeerde datamodellen (OHLCV, FreshnessCheck, DataQualityReport, StoreStats, RateLimitInfo, exceptions)
-  - `exceptions.py` — aangepaste uitzonderingen (GatewayError, SourceUnavailableError, RateLimitExceededError, InvalidDataError, StorageError)
-  - `rate_limiter.py` — rate-limitbeheer per bron (Binance weight-based, CoinGecko request-based)
-  - `store.py` — SQLite-gebaseerde lokale opslag (WAL-mode, UNIQUE constraint voor deduplicatie)
-  - `validator.py` — datakwaliteitsvalidatie (dubbele, ontbrekende intervallen, out-of-order, null-waarden, kwaliteitsscore)
-  - `cache.py` — in-memory cache met TTL
-  - `gateway.py` — hoofdingang: fetch → valideer → bewaar, incrementale updates, freshness checks, storage-limietcontrole
-- `config/data_sources.yaml` — databron configuratie (Binance, CoinGecko)
-- `tests/test_data_gateway.py` — 35 unit tests (offline, geen netwerk)
-- `tests/test_data_gateway_integration.py` — 10 integratietests (live Binance + CoinGecko API)
-- `pyproject.toml` — httpx en pydantic toegevoegd als runtime dependencies
-- `uv.lock` — opnieuw gegenereerd (24 packages)
+## 25 november 2026 — Grok phase-1-review
+Branch `grok/phase-1-review` vanuit `kilo/phase-1-data`.
 
-- Daadwerkelijke verbindingstests uitgevoerd:
-  - Binance public API: ✅ BTC/USDT, ETH/USDT, SOL/USDT, DOGE/USDT 1h klines ophaalbaar
-  - CoinGecko free API: ✅ BTC, ETH, SOL, DOGE OHLC ophaalbaar
-  - Rate-limit headers: Binance x-mbx-used-weight (2 weight per klines call)
+### Bevestigde en deels opgeloste bevindingen (ChatGPT + eigen audit)
+| Bevinding | Status |
+|---|---|
+| USD gelabeld als USDT bij CoinGecko | **Bevestigd + model gefixt** (`quote_currency`, symbol `BTC-USD`) |
+| Ontbrekend volume als 0 voorgesteld | **Bevestigd + gefixt** (`volume: Decimal \| None`) |
+| Onjuiste CoinGecko-tijdstempels/intervallen | **Bevestigd** — granularity is auto (docs); gateway moet `days`→interval mapping corrigeren (nog open in gateway.py) |
+| Onvoltooide candles niet bijgewerkt | **Bevestigd + store UPSERT** |
+| Incrementele updates missen geschiedenis bij lange gaps | **Bevestigd** — `update_incremental` gebruikt geen `startTime`; nog open in gateway |
+| Ontbrekende scheduler | **Bevestigd** — geen periodieke job; nog open |
+| Onvoldoende OHLCV-validatie | **Bevestigd + validator versterkt** |
+| Freshness vs candleleeftijd vs API-latency | **Deels** — `incomplete_open` toegevoegd; API-latency nog niet gemeten |
+| Rate-limit Retry-After / herhaalde requests | **Bevestigd** — acquire wacht niet; nog open in rate_limiter/gateway |
+| Opslaglimiet niet afgedwongen | **Bevestigd + store enforce** |
+| YAML-config niet gebruikt | **Bevestigd** — hardcoded in gateway; nog open |
+| Kill-switch in data-pad | **Gedeeltelijk** — regressietest aanwezig; gateway roept kill-switch nog niet aan vóór fetch |
 
-- Fictief-geld-controle: geen echte orders, geen wallet-toegang, geen verzonnen marktgegevens als fallback
-- Alle tests: 54 passed, 1 skipped (Python 3.14 waarschuwing)
+### Licenties (officiële bronnen geraadpleegd)
+- Binance: publieke market-data endpoints zonder auth (data-api.binance.vision / api.binance.com klines).
+- CoinGecko: free/keyless ~10–30 req/min; OHLC zonder volume; auto-granularity; attribution; geen commercial license op free tier. Zie DATA_LICENSES.md update.
 
-## 25 november 2026 — Fase 0 validatie (kilo/phase-0-validation)
-- `uv.lock`, CI-workflow, kill-switch, Dockerfile, geheimenscan, netwerkblokkade toegevoegd
-- 7 tests geslaagd, 1 overgeslagen
+### Tests
+Nieuwe regressietests in `tests/test_phase1_regressions.py`. Volledige pytest-run in deze agent-omgeving **niet** uitgevoerd (geen uv-sync + netwerkbeperkingen). CI is autoritatief.
 
-## 25 november 2026 — Fase 0 basis
-- Projectmappen, docs-plaatshouders, .gitignore, pyproject.toml, config/example.yaml, DEVELOPMENT.md
+### Niet gestart
+Fase 2. Geen merge naar main.
 
 ## Exacte volgende stap
-Wijzigingen committen op branch `kilo/phase-1-data`. Push naar GitHub is geblokkeerd (GitHub-account geschorst). Fase 2 (backtests) start pas na expliciete opdracht. Merge niet naar main.
+ChatGPT/reviewer controleert `grok/phase-1-review`. Resterende gateway-fixes (CoinGecko interval mapping, incremental startTime, kill-switch guard, YAML laden, scheduler skeleton) kunnen in een vervolg-commit of door Kilo.
