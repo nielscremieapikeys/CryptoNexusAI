@@ -1,55 +1,34 @@
 # Databronnen — licenties en voorwaarden (fase 1)
 
-Dit document legt vast welke openbare bronnen in fase 1 zijn geïntegreerd en welke voorwaarden van toepassing zijn. Niets hier is een goedkeoming om data te herdistribueren.
+Laatste onafhankelijke check: 25 november 2026 (Grok phase-1-review).
 
 ## Uitgangspunt
-- Alleen openbare of expliciet read-only bronnen.
-- Geen betaalde diensten zonder expliciete toestemming (DECISIONS).
-- Geen scraping van TradingView of andere UI's.
-- Elke bron moet vóór integratie worden gecontroleerd op actuele terms of service, rate limits en herdistributieregels.
+- Alleen openbare / read-only bronnen.
+- Geen betaalde diensten zonder expliciete toestemming.
+- Geen scraping van UI’s.
+- Geen echte orders, wallets of mining.
 
-## Geïntegreerde bronnen (fase 1 — live getest)
+## Geïntegreerde bronnen
 
-| Bron | Beoogd gebruik | Status verificatie | Rate limit | Opmerkingen |
-|---|---|---|---|---|
-| Binance public data / api.binance.com | Historische OHLCV (BTC, ETH, SOL, DOGE) | ✅ Live getest (25 nov 2026) | 1200 weight/min (x-mbx-used-weight header) | Publieke klines endpoint, geen API-sleutel vereist. Weight-based rate limiting. |
-| CoinGecko free API / api.coingecko.com | Kruiscontrole prijzen / OHLC | ✅ Live getest (25 nov 2026) | ~10 req/min (conservatief) | Gratis tier, geen API-sleutel. Geen volumedata (volume = 0). Alleen als kruiscontrole. |
+### Binance Public Market Data
+- Endpoints zonder auth: o.a. `GET /api/v3/klines` (api.binance.com) en market-data-only hosts (`data-api.binance.vision`).
+- Officiële docs: developers.binance.com (Market Data Only URLs, Klines).
+- Rate limit: weight-based (~1200 weight/min op publieke endpoints); header `x-mbx-used-weight`.
+- Data: OHLCV met volume; tijdstempels ms UTC; paren zoals BTCUSDT (quote = USDT).
+- Gebruik: onderzoek / papertrading met fictief geld; herdistributie en commerciële rechten blijven onder Binance terms — opnieuw controleren vóór publicatie van afgeleide datasets.
 
-### Binance public data — bevindingen
-- Endpoint: `GET /api/v3/klines` (publiek, geen auth)
-- Rate limiting: weight-based, header `x-mbx-used-weight` en `x-mbx-used-weight-1m`
-- Klines-call cost: 2 weight units
-- Max 1000 candles per request
-- Tijdstempels in milliseconden (UTC)
-- Data: open, high, low, close, volume, close-time, quote-volume, trade-count, etc.
-
-### CoinGecko free API — bevindingen
-- Endpoint: `GET /coins/{id}/ohlc` (publiek, geen auth)
-- Rate limiting: geen headers in response, conservatief 10 req/min ingesteld
-- Geen volumedata beschikbaar (volume wordt op 0 gezet)
-- Ondersteunde days-waarden: 1, 7, 14, 30, 90, 180, 365
-- Tijdstempels in milliseconden (UTC)
-
-## Voorgenomen bronnen (fase 6+ — nog niet geïntegreerd)
-
-| Bron | Beoogd gebruik | Status verificatie | Opmerkingen |
-|---|---|---|---|
-| Nansen | On-chain intelligence, gelabelde wallets | Niet geïntegreerd | Gratis plan: 100 startcredits, daarna ≤ 10/dag |
-| Dune | On-chain SQL-queries | Niet geïntegreerd | Free: view-only, geen API |
-| CoinStats | Portfolio/prijs/wallet data | Niet geïntegreerd | Free: 20.000 credits/maand, 2 req/s |
-| GeckoTerminal | Memecoin OHLCV (fase 6) | Niet geïntegreerd | 30 calls/min, Beta |
+### CoinGecko Free / Keyless
+- Endpoint: `GET /coins/{id}/ohlc` (api.coingecko.com).
+- Officiële docs: docs.coingecko.com — granularity is **automatisch** (1–2d → ~30m; 3–30d → 4h; 31d+ → 4d). `interval=hourly|daily` is betaald.
+- Geen volume in OHLC-response → in dit project `volume=None`, niet 0.
+- Prijzen in `vs_currency` (typisch **usd**), niet USDT.
+- Free/keyless: ~10–30 calls/min per IP; Demo-key: 100/min, 10k/maand, attribution, **geen commercial license** op free.
+- Data kan tot 2 dagen na dato worden herzien.
 
 ## Verboden / buiten scope
-- Pump.fun als handelsvenue of directe bot-integratie.
-- Mining (Kryptex e.d.).
-- Wallet- of private-key-koppelingen (OKX Wallet e.d.).
-- Elke bron die echte orderplaatsing of transactiesignering mogelijk maakt.
-- Scraping van TradingView of andere UI's.
+Pump.fun trading, mining, wallets, betaalde APIs zonder toestemming, UI-scraping.
 
-## Actie voor fase 1 (afgerond)
-1. ✅ Download de actuele terms of service van elke beoogde bron — live API-connectie getest.
-2. ✅ Rate limits genoteerd (Binance: 1200 weight/min, CoinGecko: ~10 req/min).
-3. ✅ Beslissing vastgelegd in DECISIONS en DATA_LICENSES.md.
-4. ✅ Provenance-metadata opgenomen in Data Gateway (bron, ophaaltijd, UTC).
-
-Laatste update: 25 november 2026 (Kilo phase-1-data).
+## Actiepunten
+1. Gateway moet CoinGecko-symbolen als `ASSET-USD` labelen en granularity respecteren.
+2. Attribution-string voor CoinGecko vastleggen in UI/rapporten zodra dashboard bestaat.
+3. Terms opnieuw checken bij upgrade naar betaalde tiers.
