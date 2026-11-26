@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, kilo/phase-0, kilo/phase-1-data, kilo/phase-1-validation, grok/phase-0-review, grok/phase-1-review]
+    branches: [main, kilo/phase-0, kilo/phase-1-data, kilo/phase-1-validation, kilo/phase-1-final, grok/phase-0-review, grok/phase-1-review]
   pull_request:
     branches: [main]
 
@@ -31,16 +31,17 @@ jobs:
       - name: Run secret scan (strengere patronen)
         run: |
           set -euo pipefail
-          # Verboden bestandsnamen (uitsluiten van .git, docs, CI-config en scan-config)
+          # Verboden bestandsnamen (uitsluiten van .git, docs, CI-config, scan-config en .venv dependencies)
           if find . -type f \( -name '.env' -o -name '.env.*' -o -name 'secrets.yaml' -o -name 'credentials.json' -o -name '*.pem' -o -name 'id_rsa' \) \
-               ! -path './.git/*' ! -path './docs/*' ! -path './.github/*' ! -name 'secrets.scan' | grep -q .; then
+               ! -path './.git/*' ! -path './docs/*' ! -path './.github/*' ! -path './.venv/*' ! -name 'secrets.scan' | grep -q .; then
             echo "::error::Verboden geheime bestandsnamen gevonden"
-            find . -type f \( -name '.env' -o -name '.env.*' -o -name 'secrets.yaml' -o -name 'credentials.json' -o -name '*.pem' -o -name 'id_rsa' \) ! -path './.git/*' ! -path './docs/*' ! -path './.github/*'
+            find . -type f \( -name '.env' -o -name '.env.*' -o -name 'secrets.yaml' -o -name 'credentials.json' -o -name '*.pem' -o -name 'id_rsa' \) ! -path './.git/*' ! -path './docs/*' ! -path './.github/*' ! -path './.venv/*'
             exit 1
           fi
-          # Patroonscan op broncode (uitsluiten van CI-workflow en scan-config om zelfdetectie te voorkomen)
+          # Patroonscan op broncode (uitsluiten van CI-workflow, scan-config en .venv om zelfdetectie en false positives te voorkomen)
           if grep -rInE --include='*.py' --include='*.yaml' --include='*.yml' --include='*.toml' --include='*.env' \
                --exclude='ci.yml' --exclude='secrets.scan' \
+               --exclude-dir='.venv' \
                -e '(api[_-]?key|apikey|secret[_-]?key|access[_-]?token|private[_-]?key|password)\s*[:=]\s*["'"'"'][^"'"'"']{8,}' \
                -e '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' \
                . ; then
