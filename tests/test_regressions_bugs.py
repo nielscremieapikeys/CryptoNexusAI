@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import httpx
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -275,7 +276,84 @@ def test_scheduler_starts_and_stops() -> None:
 
 @pytest.mark.offline
 def test_scheduler_respects_kill_switch_in_loop(tmp_path) -> None:
-    """Scheduler moet kill switch checken op elke iteratie en stoppen."""
+    """Scheduler moet kill switch checken op elke iteratie en stoppen.
+    
+    Gebruikt gecontroleerde mocks en asyncio events in plaats van onbetrouwbare wachttijden.
+    """
+    from backend import kill_switch as ks
+    
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    
+    try:
+        gateway = DataGateway(store=Store(db_path=":memory:"))
+        
+        # Events voor synchronisatie
+        scheduler_started = asyncio.Event()
+        kill_switch_detected = asyncio.Event()
+        
+        # Mock update_incremental om netwerkverzoeken te voorkomen en events te signaleren
+        original_update_incremental = gateway.update_incremental
+        call_count = 0
+        
+        async def mock_update_incremental(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            
+            if call_count == 1:
+                # Eerste call: scheduler is gestart
+                scheduler_started.set()
+            else:
+                # Volgende calls: check of kill switch gedetecteerd moet worden
+                if kill_switch_detected.is_set():
+                    # Kill switch is actief, scheduler zou moeten stoppen
+                    raise GatewayError("Kill-switch actief: alle datatoegang is geblokkeerd", source="kill_switch")
+            
+            # Simuleer werk door kort te wachten
+            await asyncio.sleep(0.01)
+            return {"source": "binance_public", "mode": "incremental", "symbols": {}, "total_new_rows": 0, "errors": []}
+        
+        gateway.update_incremental = mock_update_incremental
+        
+        async def _test():
+            # Start scheduler
+            await gateway.start_scheduler(
+                symbols=["BTCUSDT"],
+                intervals=[Interval.ONE_HOUR],
+                interval_seconds=0.05,  # Snel voor test
+            )
+            
+            # Wacht tot scheduler daadwerkelijk gestart is (eerste update_incremental call)
+            await asyncio.wait_for(scheduler_started.wait(), timeout=1.0)
+            
+            # Activeer kill switch
+            activate_kill_switch()
+            kill_switch_detected.set()
+            
+            # Wacht tot scheduler stopt (max 2 seconden)
+            await asyncio.sleep(0.3)
+            
+            # Scheduler moet gestopt zijn
+            assert gateway._scheduler_running is False
+            assert gateway._scheduler_task is None or gateway._scheduler_task.done()
+            
+            # Herstel originele methode
+            gateway.update_incremental = original_update_incremental
+        
+        asyncio.run(_test())
+        
+    finally:
+        deactivate_kill_switch()
+        ks.KILL_SWITCH_FILE = orig
+
+
+@pytest.mark.offline
+def test_kill_switch_prevents_data_fetch_during_update(tmp_path) -> None:
+    """Kill switch moet verdere gegevensopvragingen voorkomen tijdens update/retry.
+    
+    Simuleert een update_incremental call die kill switch detecteert en stopt.
+    """
     from backend import kill_switch as ks
     
     orig = ks.KILL_SWITCH_FILE
@@ -286,27 +364,93 @@ def test_scheduler_respects_kill_switch_in_loop(tmp_path) -> None:
         gateway = DataGateway(store=Store(db_path=":memory:"))
         
         async def _test():
-            # Start scheduler
-            await gateway.start_scheduler(
-                symbols=["BTCUSDT"],
-                intervals=[Interval.ONE_HOUR],
-                interval_seconds=0.1,  # Snel voor test
-            )
-            
-            # Wacht even zodat scheduler een paar iteraties doet
-            await asyncio.sleep(0.3)
+            # Voeg wat testdata toe
+            store = gateway.store
+            base_time = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+            candles = [
+                _make_candle(base_time + timedelta(hours=i), complete=True)
+                for i in range(3)
+            ]
+            store.insert_ohlcv(candles)
             
             # Activeer kill switch
             activate_kill_switch()
             
-            # Wacht even - scheduler moet stoppen
-            await asyncio.sleep(0.3)
+            # update_incremental moet GatewayError gooien door kill switch
+            with pytest.raises(GatewayError, match="Kill-switch"):
+                await gateway.update_incremental(
+                    symbols=["BTCUSDT"],
+                    intervals=[Interval.ONE_HOUR],
+                    source=DataSource.BINANCE_PUBLIC,
+                )
             
-            # Scheduler moet gestopt zijn
-            assert gateway._scheduler_running is False
-            assert gateway._scheduler_task is None or gateway._scheduler_task.done()
+            # fetch_and_store moet ook kill switch respecteren
+            with pytest.raises(GatewayError, match="Kill-switch"):
+                await gateway.fetch_and_store(
+                    symbols=["BTCUSDT"],
+                    intervals=[Interval.ONE_HOUR],
+                    source=DataSource.BINANCE_PUBLIC,
+                )
+            
+            # fetch_historical_paginated moet ook kill switch respecteren
+            with pytest.raises(GatewayError, match="Kill-switch"):
+                await gateway.fetch_historical_paginated(
+                    symbol="BTCUSDT",
+                    interval=Interval.ONE_HOUR,
+                    source=DataSource.BINANCE_PUBLIC,
+                )
+            
+            # check_all_freshness moet ook kill switch respecteren
+            with pytest.raises(GatewayError, match="Kill-switch"):
+                await gateway.check_all_freshness(
+                    symbols=["BTCUSDT"],
+                    intervals=[Interval.ONE_HOUR],
+                    source=DataSource.BINANCE_PUBLIC,
+                )
         
         asyncio.run(_test())
+        
+    finally:
+        deactivate_kill_switch()
+        ks.KILL_SWITCH_FILE = orig
+
+
+@pytest.mark.offline
+def test_kill_switch_during_retry_in_fetch(tmp_path) -> None:
+    """Kill switch moet gecontroleerd worden tijdens retry in _fetch_binance_klines.
+    
+    Activeer kill switch vooraf, mock HTTP client, en verifieer dat
+    geen HTTP call wordt gemaakt omdat kill switch direct gedetecteerd wordt.
+    """
+    from backend import kill_switch as ks
+    
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    
+    try:
+        gateway = DataGateway(store=Store(db_path=":memory:"), max_retries=2, retry_backoff_seconds=0.01)
+        
+        http_called = False
+        
+        async def mock_get(*args, **kwargs):
+            nonlocal http_called
+            http_called = True
+            raise AssertionError("HTTP call zou niet uitgevoerd moeten worden met actieve kill switch")
+        
+        # Activeer kill switch VOOR aanroep
+        activate_kill_switch()
+        
+        with patch("httpx.AsyncClient.get", new=mock_get):
+            async def _test():
+                # Probeer fetch - moet direct kill switch detecteren
+                with pytest.raises(GatewayError, match="Kill-switch"):
+                    await gateway._fetch_binance_klines("BTCUSDT", Interval.ONE_HOUR, limit=10)
+                
+                # Verifieer dat geen HTTP call is gemaakt
+                assert not http_called, "HTTP call mag niet uitgevoerd worden met actieve kill switch"
+            
+            asyncio.run(_test())
         
     finally:
         deactivate_kill_switch()

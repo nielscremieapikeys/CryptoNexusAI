@@ -6,6 +6,10 @@ valideerd en opgeslagen.
 
 Alle async tests gebruiken asyncio.run() omdat pytest-asyncio 1.4.0
 geen native async def test-ondersteuning biedt.
+
+ALLE TESTS IN DIT BESTAND ZIJN EXTERNE INTEGRATIETESTS.
+Ze worden uitgevoerd met: uv run pytest -m integration
+Voor CI (offline) worden ze uitgesloten met: uv run pytest -m "not integration"
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ def _run(coro):
 # Integration tests: Binance
 # ------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_binance_live_connection() -> None:
     """Binance public API is bereikbaar en retourneert geldige klines."""
 
@@ -77,6 +82,7 @@ def test_binance_live_connection() -> None:
     _run(_run_test())
 
 
+@pytest.mark.integration
 def test_binance_all_assets() -> None:
     """Alle vier de fase-1 asseten (BTC, ETH, SOL, DOGE) zijn ophaalbaar."""
 
@@ -95,6 +101,7 @@ def test_binance_all_assets() -> None:
     _run(_run_test())
 
 
+@pytest.mark.integration
 def test_binance_incremental_update() -> None:
     """Incrementele update haalt alleen nieuwe candles op."""
 
@@ -130,6 +137,7 @@ def test_binance_incremental_update() -> None:
 # Integration tests: CoinGecko (kruiscontrole)
 # ------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_coingecko_live_connection() -> None:
     """CoinGecko gratis API is bereikbaar en retourneert geldige OHLC.
 
@@ -161,6 +169,7 @@ def test_coingecko_live_connection() -> None:
 # Integration tests: Store
 # ------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_store_persists_and_retrieves() -> None:
     """Data die via de gateway wordt opgeslagen, kan worden opgehaald."""
 
@@ -186,6 +195,7 @@ def test_store_persists_and_retrieves() -> None:
     _run(_run_test())
 
 
+@pytest.mark.integration
 def test_freshness_check() -> None:
     """Freshness-check werkt met daadwerkelijk opgeslagen data."""
 
@@ -217,6 +227,7 @@ def test_freshness_check() -> None:
     _run(_run_test())
 
 
+@pytest.mark.integration
 def test_quality_report_recorded() -> None:
     """Kwaliteitsrapport wordt na import opgeslagen."""
 
@@ -240,6 +251,7 @@ def test_quality_report_recorded() -> None:
     _run(_run_test())
 
 
+@pytest.mark.integration
 def test_storage_stats() -> None:
     """Opslagstatistieken weerspiegelen de opgeslagen data."""
 
@@ -274,6 +286,7 @@ def test_storage_stats() -> None:
 # Integration tests: full fetch_and_store flow
 # ------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_fetch_and_store_full_flow() -> None:
     """Volledige fetch-validate-store flow werkt end-to-end."""
 
@@ -309,6 +322,7 @@ def test_fetch_and_store_full_flow() -> None:
 # Integration tests: rate limiter
 # ------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_rate_limit_info_available() -> None:
     """Rate-limit informatie is beschikbaar na API-calls."""
 

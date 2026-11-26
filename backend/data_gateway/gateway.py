@@ -235,6 +235,8 @@ class DataGateway:
         attempts = 0
         for attempt in range(self.max_retries):
             attempts = attempt + 1
+            # Check kill switch op elke retry-iteratie
+            self._check_kill_switch()
             # Reserveer rate-limit capaciteit voor ELKE HTTP poging (inclusief retries)
             self.rate_limiter.acquire(DataSource.BINANCE_PUBLIC, weight=1)
             try:
@@ -365,6 +367,8 @@ class DataGateway:
         attempts = 0
         for attempt in range(self.max_retries):
             attempts = attempt + 1
+            # Check kill switch op elke retry-iteratie
+            self._check_kill_switch()
             # Reserveer rate-limit capaciteit voor ELKE HTTP poging (inclusief retries)
             self.rate_limiter.acquire(DataSource.COINGECKO_FREE, weight=1)
             try:

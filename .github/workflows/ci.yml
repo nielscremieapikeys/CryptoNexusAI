@@ -61,5 +61,5 @@ jobs:
           fi
           echo "Geen verboden bibliotheken in lockfile"
 
-      - name: Run tests (offline marker)
-        run: uv run pytest -m "offline or unit or not integration" --tb=short
+      - name: Run offline tests (excl. integratietests)
+        run: uv run pytest -m "not integration" --tb=short
