@@ -214,7 +214,6 @@ class DataGateway:
         limit: int = 1000,
     ) -> list[OHLCV]:
         """Haalt OHLCV-klines op van Binance public API."""
-        self.rate_limiter.acquire(DataSource.BINANCE_PUBLIC, weight=1)
 
         client = await self._get_client()
         params: dict[str, Any] = {
@@ -231,6 +230,8 @@ class DataGateway:
         attempts = 0
         for attempt in range(self.max_retries):
             attempts = attempt + 1
+            # Reserveer rate-limit capaciteit voor ELKE HTTP poging (inclusief retries)
+            self.rate_limiter.acquire(DataSource.BINANCE_PUBLIC, weight=1)
             try:
                 r = await client.get(f"{BINANCE_BASE_URL}/klines", params=params)
                 # Rate-limit weight uit header lezen
@@ -256,31 +257,38 @@ class DataGateway:
                 raw = r.json()
 
                 candles: list[OHLCV] = []
-                for entry in raw:
+                now_utc = datetime.now(timezone.utc)
+                for idx, entry in enumerate(raw):
                     if len(entry) < 11:
                         raise InvalidDataError(
                             f"Onvolledige Binance-kline voor {symbol}",
                             source=DataSource.BINANCE_PUBLIC.value,
                         )
                     try:
+                        open_time = datetime.fromtimestamp(
+                            entry[0] / 1000.0, tz=timezone.utc
+                        )
+                        close_time = datetime.fromtimestamp(
+                            entry[6] / 1000.0, tz=timezone.utc
+                        )
+                        # Laatste candle in response is meestal de nog openstaande candle
+                        # Markeer als incomplete als close_time in de toekomst ligt
+                        # of als het de laatste candle is en close_time > now
+                        is_complete = not (idx == len(raw) - 1 and close_time > now_utc)
                         candles.append(
                             OHLCV(
                                 symbol=symbol,
                                 interval=interval,
-                                open_time=datetime.fromtimestamp(
-                                    entry[0] / 1000.0, tz=timezone.utc
-                                ),
+                                open_time=open_time,
                                 open=Decimal(str(entry[1])),
                                 high=Decimal(str(entry[2])),
                                 low=Decimal(str(entry[3])),
                                 close=Decimal(str(entry[4])),
                                 volume=Decimal(str(entry[5])),
-                                close_time=datetime.fromtimestamp(
-                                    entry[6] / 1000.0, tz=timezone.utc
-                                ),
+                                close_time=close_time,
                                 source=DataSource.BINANCE_PUBLIC,
                                 quote_currency="USDT",
-                                is_complete=True,
+                                is_complete=is_complete,
                             )
                         )
                     except (ValueError, IndexError) as exc:
@@ -318,7 +326,6 @@ class DataGateway:
         CoinGecko biedt geen echte OHLCV met volume via het gratis endpoint;
         volume is None. Dit wordt gebruikt alleen als kruiscontrole, niet als primaire bron.
         """
-        self.rate_limiter.acquire(DataSource.COINGECKO_FREE, weight=1)
 
         client = await self._get_client()
         coin_id = COINGECKO_IDS[asset]
@@ -330,6 +337,8 @@ class DataGateway:
         attempts = 0
         for attempt in range(self.max_retries):
             attempts = attempt + 1
+            # Reserveer rate-limit capaciteit voor ELKE HTTP poging (inclusief retries)
+            self.rate_limiter.acquire(DataSource.COINGECKO_FREE, weight=1)
             try:
                 r = await client.get(
                     f"{COINGECKO_BASE_URL}/coins/{coin_id}/ohlc", params=params
@@ -412,6 +421,7 @@ class DataGateway:
         en kwaliteitsrapporten. Geen verzonnen data: bij fout wordt een
         SourceUnavailableError opgeworpen.
         """
+        self._check_kill_switch()
         symbols = symbols or DEFAULT_SYMBOLS
         intervals = intervals or DEFAULT_INTERVALS
 
@@ -549,6 +559,7 @@ class DataGateway:
         Gebruikt historische paginering bij langere onderbrekingen.
         Geschikt voor automatische koersupdates (bijv. via scheduler).
         """
+        self._check_kill_switch()
         symbols = symbols or DEFAULT_SYMBOLS
         intervals = intervals or DEFAULT_INTERVALS
 
@@ -580,8 +591,8 @@ class DataGateway:
                             start_time=start_time,
                             end_time=end_time,
                         )
-                        candles = []  # Al opgeslagen via fetch_historical_paginated
                         new_rows = result.get("new_rows", 0)
+                        quality_score = result.get("quality_score", 0.0)
                     else:
                         candles = await self._fetch_from_source(
                             source, symbol, interval, limit=200
@@ -601,10 +612,11 @@ class DataGateway:
                         report = validate_candles(candles, symbol, interval, source)
                         self.store.record_quality_report(report)
                         new_rows = self.store.insert_ohlcv(candles)
+                        quality_score = report.quality_score
 
                     results["symbols"][symbol][interval.value] = {
                         "new_rows": new_rows,
-                        "quality_score": report.quality_score,
+                        "quality_score": quality_score,
                     }
                     results["total_new_rows"] += new_rows
 
@@ -655,6 +667,7 @@ class DataGateway:
         Retourneert een samenvatting met aantal pagina's, totaal candles,
         en gedetecteerde gaps.
         """
+        self._check_kill_switch()
         if source != DataSource.BINANCE_PUBLIC:
             raise InvalidDataError(
                 "Historische paginering wordt alleen ondersteund voor Binance",
@@ -731,15 +744,22 @@ class DataGateway:
 
         Gebruikt alleen afgesloten candles voor de versheidbepaling.
         """
+        self._check_kill_switch()
         symbols = symbols or DEFAULT_SYMBOLS
         intervals = intervals or DEFAULT_INTERVALS
 
         checks: list[FreshnessCheck] = []
         for symbol in symbols:
             for interval in intervals:
-                latest = self.store.get_latest_open_time(symbol, interval, source)
+                # Gebruik alleen afgesloten candles voor freshness
+                latest_closed = self.store.get_latest_complete_open_time(symbol, interval, source)
+                # Check of er een incomplete candle open is
+                latest_any = self.store.get_latest_open_time(symbol, interval, source)
+                incomplete_open = latest_any is not None and latest_any != latest_closed
                 max_age = FRESHNESS_MAX_AGE.get(interval, 3600)
-                check = check_freshness(latest, interval, source, symbol, max_age)
+                check = check_freshness(
+                    latest_closed, interval, source, symbol, max_age, incomplete_open=incomplete_open
+                )
                 checks.append(check)
                 self.store.record_freshness(check)
         return checks
@@ -748,12 +768,15 @@ class DataGateway:
     # Opslag en statistieken
     # ------------------------------------------------------------------
     def get_stats(self) -> StoreStats:
+        self._check_kill_switch()
         return self.store.get_stats()
 
     def get_database_size_mb(self) -> float:
+        self._check_kill_switch()
         return self.store.get_database_size_mb()
 
     def get_row_count(self) -> int:
+        self._check_kill_switch()
         return self.store.get_row_count()
 
     def get_ohlcv(
@@ -765,9 +788,11 @@ class DataGateway:
         end_time: datetime | None = None,
         limit: int | None = None,
     ) -> list[OHLCV]:
+        self._check_kill_switch()
         return self.store.get_ohlcv(symbol, interval, source, start_time, end_time, limit)
 
     def get_rate_limit_info(self) -> list[RateLimitInfo]:
+        self._check_kill_switch()
         return self.rate_limiter.all_info()
 
     def check_storage_limits(self, max_db_size_mb: float | None = None) -> dict[str, Any]:
@@ -807,6 +832,60 @@ class DataGateway:
         else:
             check["action_required"] = None
         return check
+
+    # ------------------------------------------------------------------
+    # Scheduler voor automatische updates
+    # ------------------------------------------------------------------
+    async def start_scheduler(
+        self,
+        symbols: list[str] | None = None,
+        intervals: list[Interval] | None = None,
+        source: DataSource = DataSource.BINANCE_PUBLIC,
+        interval_seconds: float = 300.0,  # 5 minuten standaard
+    ) -> None:
+        """Start een achtergrondtaak die periodiek incrementele updates uitvoert.
+
+        De scheduler roept update_incremental aan met de opgegeven parameters.
+        Gebruik stop_scheduler() om de taak te stoppen.
+        """
+        self._check_kill_switch()
+        
+        if hasattr(self, "_scheduler_task") and self._scheduler_task is not None:
+            # Scheduler draait al; stop eerst
+            await self.stop_scheduler()
+
+        self._scheduler_symbols = symbols or DEFAULT_SYMBOLS
+        self._scheduler_intervals = intervals or DEFAULT_INTERVALS
+        self._scheduler_source = source
+        self._scheduler_interval_seconds = interval_seconds
+        self._scheduler_running = True
+
+        async def _run_scheduler() -> None:
+            while self._scheduler_running:
+                try:
+                    await self.update_incremental(
+                        symbols=self._scheduler_symbols,
+                        intervals=self._scheduler_intervals,
+                        source=self._scheduler_source,
+                    )
+                except Exception:
+                    # Log fout maar blijf draaien
+                    pass
+                await asyncio.sleep(self._scheduler_interval_seconds)
+
+        self._scheduler_task = asyncio.create_task(_run_scheduler())
+
+    async def stop_scheduler(self) -> None:
+        """Stop de achtergrond-scheduler taak."""
+        self._check_kill_switch()
+        self._scheduler_running = False
+        if hasattr(self, "_scheduler_task") and self._scheduler_task is not None:
+            self._scheduler_task.cancel()
+            try:
+                await self._scheduler_task
+            except asyncio.CancelledError:
+                pass
+            self._scheduler_task = None
 
 
 def _interval_timedelta(interval: Interval) -> timedelta:

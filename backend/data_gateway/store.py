@@ -125,6 +125,16 @@ class Store:
         if "is_complete" not in cols:
             conn.execute("ALTER TABLE ohlcv ADD COLUMN is_complete INTEGER NOT NULL DEFAULT 1")
         
+        # Migratie: volume kolom moet NULL kunnen zijn voor CoinGecko data
+        # SQLite ondersteunt geen ALTER COLUMN DROP NOT NULL, dus hermaak tabel indien nodig
+        volume_not_null = False
+        for r in conn.execute("PRAGMA table_info(ohlcv)").fetchall():
+            if r[1] == "volume" and r[3] == 1:  # notnull == 1 betekent NOT NULL
+                volume_not_null = True
+                break
+        if volume_not_null:
+            self._migrate_volume_nullable(conn)
+        
         qcols = {r[1] for r in conn.execute("PRAGMA table_info(quality_reports)").fetchall()}
         if "invalid_ohlc" not in qcols:
             conn.execute("ALTER TABLE quality_reports ADD COLUMN invalid_ohlc INTEGER NOT NULL DEFAULT 0")
@@ -139,6 +149,68 @@ class Store:
                 (self.SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()),
             )
             conn.commit()
+
+    def _migrate_volume_nullable(self, conn: sqlite3.Connection) -> None:
+        """Migreert de ohlcv tabel zodat volume NULL mag zijn.
+        
+        SQLite ondersteunt geen ALTER COLUMN DROP NOT NULL, dus we maken
+        een nieuwe tabel aan met het juiste schema, kopiëren de data,
+        en vervangen de oude tabel.
+        """
+        # Maak nieuwe tabel met volume NULLABLE
+        conn.executescript(
+            """
+            CREATE TABLE ohlcv_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                interval TEXT NOT NULL,
+                open_time INTEGER NOT NULL,
+                open TEXT NOT NULL,
+                high TEXT NOT NULL,
+                low TEXT NOT NULL,
+                close TEXT NOT NULL,
+                volume TEXT,  -- NULLABLE voor CoinGecko
+                close_time INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                quote_currency TEXT NOT NULL DEFAULT 'USDT',
+                is_complete INTEGER NOT NULL DEFAULT 1,
+                ingested_at TEXT NOT NULL,
+                UNIQUE(symbol, interval, open_time, source)
+            );
+            
+            CREATE INDEX IF NOT EXISTS idx_ohlcv_symbol_interval_time_new
+                ON ohlcv_new(symbol, interval, open_time);
+            CREATE INDEX IF NOT EXISTS idx_ohlcv_source_new
+                ON ohlcv_new(source);
+            """
+        )
+        
+        # Kopieer data
+        conn.execute(
+            """
+            INSERT INTO ohlcv_new
+            (id, symbol, interval, open_time, open, high, low, close, volume,
+             close_time, source, quote_currency, is_complete, ingested_at)
+            SELECT id, symbol, interval, open_time, open, high, low, close, volume,
+                   close_time, source, quote_currency, is_complete, ingested_at
+            FROM ohlcv
+            """
+        )
+        
+        # Vervang oude tabel
+        conn.execute("DROP TABLE ohlcv")
+        conn.execute("ALTER TABLE ohlcv_new RENAME TO ohlcv")
+        
+        # Herstel indexes (worden niet meegenomen bij RENAME)
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ohlcv_symbol_interval_time
+                ON ohlcv(symbol, interval, open_time);
+            CREATE INDEX IF NOT EXISTS idx_ohlcv_source
+                ON ohlcv(source);
+            """
+        )
+        conn.commit()
 
     def close(self) -> None:
         if self._conn is not None:
@@ -306,6 +378,32 @@ class Store:
             return None
         return self._epoch_ms_to_utc(row["open_time"])
 
+    def get_latest_complete_open_time(
+        self, symbol: str, interval: Interval, source: DataSource
+    ) -> datetime | None:
+        """Haalt de laatste open_time op van een AFGESLOTEN candle (is_complete=1).
+        
+        Gebruikt voor freshness checks om niet de lopende (incomplete) candle te meten.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT open_time FROM ohlcv
+                WHERE symbol = ? AND interval = ? AND source = ? AND is_complete = 1
+                ORDER BY open_time DESC LIMIT 1
+                """,
+                (symbol, interval.value, source.value),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise StorageError(
+                f"Fout bij ophalen van laatste complete open_time: {exc}",
+                operation="get_latest_complete_open_time",
+            ) from exc
+        if row is None:
+            return None
+        return self._epoch_ms_to_utc(row["open_time"])
+
     def record_freshness(self, check: FreshnessCheck) -> None:
         conn = self._connect()
         try:
@@ -435,7 +533,15 @@ class Store:
     def get_database_size_mb(self) -> float:
         if not self.db_path.exists():
             return 0.0
-        return self.db_path.stat().st_size / (1024 * 1024)
+        total_size = self.db_path.stat().st_size
+        # Voeg WAL en SHM bestanden toe als ze bestaan (SQLite WAL mode)
+        wal_path = Path(str(self.db_path) + "-wal")
+        shm_path = Path(str(self.db_path) + "-shm")
+        if wal_path.exists():
+            total_size += wal_path.stat().st_size
+        if shm_path.exists():
+            total_size += shm_path.stat().st_size
+        return total_size / (1024 * 1024)
 
     def get_row_count(self) -> int:
         conn = self._connect()

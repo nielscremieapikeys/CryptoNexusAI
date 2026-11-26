@@ -25,6 +25,7 @@ class RateLimitState:
     weight_used: int = 0
     window_start: float = field(default_factory=time.time)
     retry_after_seconds: Optional[int] = None
+    retry_after_until: Optional[float] = None  # Unix timestamp wanneer retry_after verloopt
 
     def reset_window_if_needed(self) -> None:
         """Reset de teller wanneer het venster van 1 minuut is verstreken."""
@@ -33,11 +34,20 @@ class RateLimitState:
             self.window_start = now
             self.request_count = 0
             self.weight_used = 0
+            # retry_after verloopt niet automatisch met window reset
+            # die heeft eigen expiry
+        # Check of retry_after verlopen is
+        if self.retry_after_until is not None and now >= self.retry_after_until:
             self.retry_after_seconds = None
+            self.retry_after_until = None
 
     def can_proceed(self, weight: int = 1) -> bool:
         """Controleert of een request met gegeven weight kan worden gedaan."""
         self.reset_window_if_needed()
+        # Check retry_after eerst
+        if self.retry_after_seconds is not None and self.retry_after_until is not None:
+            if time.time() < self.retry_after_until:
+                return False
         if self.request_count >= self.max_requests_per_minute:
             return False
         if self.max_weight_per_minute is not None:
@@ -53,6 +63,7 @@ class RateLimitState:
     def set_retry_after(self, seconds: int) -> None:
         """Stelt een wachtijd in na een rate-limit fout."""
         self.retry_after_seconds = seconds
+        self.retry_after_until = time.time() + seconds
 
     def to_info(self) -> RateLimitInfo:
         """Converteert naar een RateLimitInfo model."""
