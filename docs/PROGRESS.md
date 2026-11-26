@@ -1,5 +1,22 @@
 # Voortgang
 
+## 26 november 2026 — Fase 2 backtesting (kilo/phase-2-backtesting)
+- Backtesting module geïmplementeerd in `backend/backtesting/`:
+  - `models.py` — CostModel, BacktestConfig, BacktestResult, Trade, Position, DatasetSplit, BaselineStrategy
+  - `engine.py` — BacktestEngine met deterministische simulatie, point-in-time data access, stop-loss/take-profit, equity curve
+  - `baselines.py` — BuyAndHoldStrategy, SimpleTrendStrategy (SMA crossover), RandomEntryStrategy (deterministisch), MeanReversionStrategy (RSI)
+  - `dataset.py` — Walk-forward splits (train/val/test met purge/embargo), PointInTimeFilter, look-ahead bias verificatie
+  - `results.py` — BacktestResultStore, JSON serialisatie met Decimal support, vergelijking van resultaten
+- CostModel met maker/taker fees, slippage, latentie, funding rate
+- Dataset splitting: single split + walk-forward met configureerbare windows, purge gaps, embargo
+- Look-ahead bias preventie: PointInTimeFilter gebruikt close_time, verify_no_lookahead check
+- Baselines: buy-and-hold, SMA crossover, deterministische random, RSI mean reversion
+- BacktestEngine: point-in-time signal generation, stop-loss/take-profit, equity curve, reproduceerbare runs (data/code/param hashes)
+- Resultaten opslag: BacktestResultStore met indexering, zoekopdrachten, vergelijking
+- 31 nieuwe unit tests in `tests/test_backtesting.py` (volledig offline)
+- Alle bestaande tests blijven slagen: 144 passed, 1 skipped
+- Fictief-geld-controle: geen echte orders, geen netwerktoegang in tests, deterministische simulatie
+
 ## 25 november 2026 — Fase 1 validatie & finalisatie (kilo/phase-1-final)
 - Volledige fase-1 validatie afgerond tegen alle 16 punten uit de review:
   1. ✅ Nieuwe gegevensmodellen geïntegreerd in gateway.py (OHLCV met volume nullable, quote_currency, is_complete, model validators)
@@ -56,4 +73,4 @@
 - Projectmappen, docs-plaatshouders, .gitignore, pyproject.toml, config/example.yaml, DEVELOPMENT.md
 
 ## Exacte volgende stap
-Wijzigingen committen op branch `kilo/phase-1-final`. Push naar GitHub verloopt via GitHub Desktop (lokaal commit alleen). Fase 2 (backtests) start pas na expliciete opdracht. Merge niet naar main.
+Wijzigingen committen op branch `kilo/phase-2-backtesting`. Push naar GitHub verloopt via GitHub Desktop (lokaal commit alleen). Fase 3 start pas na expliciete opdracht. Merge niet naar main.

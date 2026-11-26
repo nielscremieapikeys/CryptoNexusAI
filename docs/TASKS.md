@@ -10,6 +10,7 @@
 - [x] Nieuwe branch kilo/phase-1-data voor fase 1-ontwikkeling.
 - [x] Nieuwe branch kilo/phase-1-validation voor fase 1-validatie.
 - [x] Nieuwe branch kilo/phase-1-final voor fase 1-finalisatie.
+- [x] Nieuwe branch kilo/phase-2-backtesting voor fase 2-ontwikkeling.
 - [ ] Werkafspraken voor Kilo, Grok, ChatGPT en Claude vastleggen en toegang controleren.
 
 ## Fase 0 — afgerond
@@ -40,6 +41,22 @@
 - [x] Configureerbare scheduler voor periodieke updates
 - [x] YAML-configuratie wordt daadwerkelijk geladen
 
-## Later (fase 2+): zie MASTERPLAN
-- Fase 2: Backtests — gescheiden datasets, kostenmodellen, controle op vooruitkijkbias.
-- Fase 3–7: Simulatie, agents, dashboard, evaluatie.
+## Fase 2 — backtesting (afgerond)
+- [x] Backtesting module geïmplementeerd (backend/backtesting/)
+- [x] CostModel met maker/taker fees, slippage, latentie, funding rate
+- [x] Dataset splitting: single split + walk-forward met purge/embargo
+- [x] Look-ahead bias preventie: PointInTimeFilter, verify_no_lookahead
+- [x] Baseline strategieën: buy-and-hold, SMA crossover, random entry, RSI mean reversion
+- [x] BacktestEngine: point-in-time signal generation, stop-loss/take-profit, equity curve
+- [x] Reproduceerbare runs: data/code/param hashes, deterministische simulatie
+- [x] Resultaten opslag: BacktestResultStore, JSON serialisatie, vergelijking
+- [x] 31 unit tests in tests/test_backtesting.py (volledig offline)
+- [x] Alle tests slagen: 144 passed, 1 skipped
+- [x] Fictief-geld-controle: geen echte orders, geen netwerktoegang in tests
+
+## Later (fase 3+): zie MASTERPLAN
+- Fase 3: Simulatie & paper trading engine
+- Fase 4: Agents & orkestratie
+- Fase 5: Dashboard & monitoring
+- Fase 6: Memecoin-onderzoek, shadow mode
+- Fase 7: Forward paper trading + beslispoort

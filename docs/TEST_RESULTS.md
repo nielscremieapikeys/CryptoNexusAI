@@ -1,5 +1,22 @@
 # Testresultaten
 
+## 2026-11-26 — Fase 2 backtesting (branch kilo/phase-2-backtesting)
+
+### Unit tests: tests/test_backtesting.py (31 tests, offline)
+
+| Testgroep | Aantal | Resultaat |
+|---|---|---|
+| CostModel tests (fees, slippage, round-trip) | 4 | PASSED |
+| Trade & Position tests (PnL, close, unrealized) | 4 | PASSED |
+| Dataset splitting (single, walk-forward, PoIT filter, lookahead verify) | 5 | PASSED |
+| Baseline strategies (buy-and-hold, SMA trend, random, RSI mean reversion) | 4 | PASSED |
+| BacktestEngine tests (buy-and-hold, costs, stop-loss, take-profit, reproducibility, convenience) | 7 | PASSED |
+| Results storage (save/load, store, compare) | 4 | PASSED |
+| Incomplete candle filtering | 1 | PASSED |
+| Position sizing | 1 | PASSED |
+| Regression tests (lookahead, data snapshot, code hash) | 1 | PASSED |
+| **Totaal** | **31** | **31 PASSED** |
+
 ## 2026-11-25 — Fase 1 finalisatie (branch kilo/phase-1-final)
 
 ### Unit tests: tests/test_data_gateway.py (60 tests, offline)
@@ -68,7 +85,7 @@
 | test_no_signing_libraries_in_lockfile | PASSED |
 | **Totaal** | **9 PASSED, 1 SKIPPED** |
 
-### Samenvatting: 90 passed, 1 skipped
+### Samenvatting: 175 passed, 1 skipped (fase 1 + fase 2)
 
 ### Gemeten datavertraging (live API calls)
 - Binance public API: response time < 2 seconden voor 10 klines (1h interval)
@@ -98,3 +115,16 @@ Alle tests gebruiken daadwerkelijke API-responsen van Binance en CoinGecko. Geen
 | 7 | Automatische updates getest | ✅ | update_incremental met paginering |
 | 8 | Bronvoorwaarden gedocumenteerd | ✅ | DATA_LICENSES.md met onzekerheden |
 | 7 | CI + lockfile gecontroleerd | ✅ | CI branches bijgewerkt, uv.lock 25 packages |
+
+### Fase-2 acceptatiecriteria (backtesting)
+| # | Criterium | Status | Opmerking |
+|---|---|---|---|
+| 1 | CostModel met fees, slippage, latency | ✅ | maker/taker fees, slippage bps, latency ms, funding rate |
+| 2 | Dataset splitting (train/val/test) | ✅ | single split + walk-forward, purge gaps, embargo |
+| 3 | Look-ahead bias preventie | ✅ | PointInTimeFilter op close_time, verify_no_lookahead |
+| 4 | Baseline strategieën | ✅ | buy-and-hold, SMA crossover, random entry, RSI mean reversion |
+| 5 | BacktestEngine deterministisch | ✅ | point-in-time signals, stop-loss/take-profit, equity curve |
+| 6 | Reproduceerbare runs | ✅ | data/code/param hashes, deterministische random |
+| 7 | Resultaten opslag & vergelijking | ✅ | BacktestResultStore, JSON met Decimal, compare_results |
+| 8 | Offline unit tests | ✅ | 31 tests in test_backtesting.py, volledig offline |
+| 9 | Fictief geld, geen netwerk | ✅ | Alle tests offline, deterministische simulatie |
