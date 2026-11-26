@@ -62,10 +62,12 @@ COINGECKO_IDS = {
 }
 
 # Map van CoinGecko interval naar days-parameter.
-# CoinGecko ohlc endpoint: days=1 -> uurlijkse data, days=365 -> dagelijkse data, etc.
+# CoinGecko ohlc endpoint granulariteit (gratis tier):
+# - 1-2 dagen: 30 minuten (niet in onze Interval enum)
+# - 3-30 dagen: 4 uur -> Interval.FOUR_HOURS
+# - 31+ dagen: 4 dagen (niet in onze Interval enum)
 COINGECKO_DAYS = {
-    Interval.ONE_HOUR: 1,
-    Interval.ONE_DAY: 365,
+    Interval.FOUR_HOURS: 7,  # days=7 -> 4 uur granularity
 }
 
 # Standaard assetten en intervallen voor fase 1
@@ -183,6 +185,9 @@ class DataGateway:
         return self._client
 
     async def close(self) -> None:
+        # Stop scheduler eerst als die draait
+        if hasattr(self, "_scheduler_task") and self._scheduler_task is not None:
+            await self.stop_scheduler()
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
@@ -325,12 +330,35 @@ class DataGateway:
 
         CoinGecko biedt geen echte OHLCV met volume via het gratis endpoint;
         volume is None. Dit wordt gebruikt alleen als kruiscontrole, niet als primaire bron.
+
+        Let op: CoinGecko OHLC endpoint retourneert de *sluitingstijd* (close_time)
+        en de granulariteit hangt af van de 'days' parameter:
+        - 1-2 dagen: 30 minuten
+        - 3-30 dagen: 4 uur
+        - 31+ dagen: 4 dagen
         """
+
+        def _coingecko_granularity(days_param: int) -> timedelta:
+            """Bepaal de granulariteit op basis van days parameter (per CoinGecko docs)."""
+            if days_param <= 2:
+                return timedelta(minutes=30)
+            elif days_param <= 30:
+                return timedelta(hours=4)
+            else:
+                return timedelta(days=4)
+
+        expected_granularity = _coingecko_granularity(days)
+        # Controleer of de gevraagde interval overeenkomt met de verwachte granulariteit
+        requested_granularity = _interval_timedelta(interval)
+        if requested_granularity != expected_granularity:
+            raise InvalidDataError(
+                f"CoinGecko interval {interval.value} komt niet overeen met days={days} "
+                f"(verwacht: {expected_granularity})",
+                source=DataSource.COINGECKO_FREE.value,
+            )
 
         client = await self._get_client()
         coin_id = COINGECKO_IDS[asset]
-        # CoinGecko ohlc endpoint ondersteunt days=1, 7, 14, 30, 90, 180, 365
-        # interval wordt afgeleid uit days (1 dag = uurlijkse data)
         params: dict[str, Any] = {"vs_currency": "usd", "days": days}
 
         last_error: Exception | None = None
@@ -357,6 +385,7 @@ class DataGateway:
 
                 candles: list[OHLCV] = []
                 # CoinGecko returns [timestamp, open, high, low, close]
+                # timestamp is de SLUITINGSTIJD (close_time) in milliseconden
                 for entry in raw:
                     if len(entry) < 5:
                         raise InvalidDataError(
@@ -365,8 +394,8 @@ class DataGateway:
                         )
                     try:
                         ts = entry[0] / 1000.0
-                        open_time = datetime.fromtimestamp(ts, tz=timezone.utc)
-                        close_time = open_time + _interval_timedelta(interval)
+                        close_time = datetime.fromtimestamp(ts, tz=timezone.utc)
+                        open_time = close_time - expected_granularity
                         # CoinGecko OHLC geeft geen volume; volume is None
                         candles.append(
                             OHLCV(
@@ -863,11 +892,17 @@ class DataGateway:
         async def _run_scheduler() -> None:
             while self._scheduler_running:
                 try:
+                    # Check kill switch op elke iteratie
+                    self._check_kill_switch()
                     await self.update_incremental(
                         symbols=self._scheduler_symbols,
                         intervals=self._scheduler_intervals,
                         source=self._scheduler_source,
                     )
+                except GatewayError:
+                    # Kill switch actief - stop scheduler
+                    self._scheduler_running = False
+                    break
                 except Exception:
                     # Log fout maar blijf draaien
                     pass
