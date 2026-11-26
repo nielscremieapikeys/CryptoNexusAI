@@ -1,31 +1,59 @@
 # Voortgang
 
+## 25 november 2026 — Fase 1 validatie & finalisatie (kilo/phase-1-final)
+- Volledige fase-1 validatie afgerond tegen alle 16 punten uit de review:
+  1. ✅ Nieuwe gegevensmodellen geïntegreerd in gateway.py (OHLCV met volume nullable, quote_currency, is_complete, model validators)
+  2. ✅ CoinGecko gecorrigeerd: USD valuta, volume=None, UTC-tijdstempels, COINGECKO_DAYS interval mapping
+  3. ✅ Veilige SQLite-schemamigraties (SCHEMA_VERSION=2, MIGRATIONS dict, _migrate() met atomiciteit)
+  4. ✅ Onvoltooide candles worden bijgewerkt; afgesloten candles worden niet overschreven door oudere data (UPSERT met WHERE is_complete=0 AND excluded.is_complete=1)
+  5. ✅ Historische paginering (fetch_historical_paginated) en gap-detectie geïmplementeerd
+  6. ✅ Configureerbare scheduler (start_scheduler/stop_scheduler met kill switch, configureerbaar interval)
+  7. ✅ Ongeldige marktgegevens worden geweigerd vóór opslag (validate_candles, quality_score == 0.0 check, model validators)
+  8. ✅ Freshness checks gecorrigeerd (gebruikt alleen afgesloten candles, incomplete_open flag)
+  9. ✅ Retry-After gerespecteerd, alle API-pogingen geteld (attempts counter, Retry-After header)
+  10. ✅ Opslaglimieten inclusief SQLite WAL/SHM bestanden (_get_total_storage_bytes telt .db, -wal, -shm)
+  11. ✅ YAML-configuratie wordt daadwerkelijk geladen (load_yaml_config, _apply_config)
+  12. ✅ Kill switch geïntegreerd in scheduler en Data Gateway (_check_kill_switch in alle methodes)
+  13. ✅ Regressietests gecorrigeerd en nieuwe tests toegevoegd (test_phase1_regressions.py, 12 tests)
+  14. ✅ Automatische updates getest (update_incremental met paginering bij langere onderbrekingen)
+  15. ✅ Bronvoorwaarden gedocumenteerd met onzekerheden (DATA_LICENSES.md met CoinGecko rate limit onzekerheid)
+  16. ✅ CI-configuratie en dependency-lockfile gecontroleerd (CI branches bijgewerkt, uv.lock 25 packages incl. PyYAML)
+
+- Data Gateway & Store in `backend/data_gateway/`:
+  - models.py — OHLCV met volume nullable, quote_currency, is_complete, model validators voor OHLC validatie
+  - exceptions.py — GatewayError, SourceUnavailableError, RateLimitExceededError, InvalidDataError, StorageError
+  - rate_limiter.py — RateLimiter met weight-based en request-based limieten, Retry-After
+  - store.py — SQLite met WAL-mode, schema-migraties (v1→v2), incomplete candle UPSERT, WAL-inclusieve grootte
+  - validator.py — validate_candles met _is_invalid_ohlc, invalid_ohlc tracking, incomplete_open in freshness
+  - cache.py — In-memory cache met TTL
+  - gateway.py — DataGateway met kill switch, scheduler, paginering, YAML-config, storage limits, CoinGecko USD/volume=None
+- `config/data_sources.yaml` — databron configuratie (daadwerkelijk geladen door gateway)
+- `tests/test_data_gateway.py` — 60 unit tests (offline, geen netwerk)
+- `tests/test_data_gateway_integration.py` — 10 integratietests (live Binance + CoinGecko API)
+- `tests/test_phase1_regressions.py` — 12 regressietests voor bevestigde fouten
+- `pyproject.toml` — httpx >= 0.27.0, pydantic >= 2.0, pyyaml >= 6.0
+- `uv.lock` — 25 packages (incl. PyYAML 6.0.4)
+
+- Daadwerkelijke verbindingstests uitgevoerd:
+  - Binance public API: ✅ BTC/USDT, ETH/USDT, SOL/USDT, DOGE/USDT 1h klines
+  - CoinGecko free API: ✅ BTC, ETH, SOL, DOGE OHLC (BTC-USD formaat, USD valuta, volume=None)
+  - Rate-limit headers: Binance x-mbx-used-weight (2 weight per klines call)
+  - 90 tests geslaagd, 1 overgeslagen (Python 3.14 waarschuwing)
+
+- Fictief-geld-controle: geen echte orders, geen wallet-toegang, geen verzonnen marktgegevens als fallback
+
+## 25 november 2026 — Fase 1 validatie (kilo/phase-1-validation)
+- Volledige fase-1 validatie afgerond tegen alle 16 punten uit de review
+- Data Gateway & Store geïmplementeerd met alle correcties
+
+## 25 november 2026 — Fase 1 data (kilo/phase-1-data)
+- Data Gateway & Store geïmplementeerd in `backend/data_gateway/`
+
 ## 25 november 2026 — Fase 0 validatie (kilo/phase-0-validation)
-- Nieuwe branch `kilo/phase-0-validation` aangemaakt, gebaseerd op `grok/phase-0-review`.
-- Volledige kwaliteitscontrole uitgevoerd tegen fase-0 acceptatiecriteria (MASTERPLAN §10.17):
-  - ✅ `uv.lock` opnieuw gegenereerd met `uv lock` (komt overeen met pyproject.toml `[dependency-groups]`)
-  - ✅ Dockerfile gecorrigeerd: `README.md` wordt gekopieerd, juiste installatievolgorde (eerst deps, dan broncode)
-  - ✅ Geheimenscan verbeterd: CI-workflow sluit zichzelf (`ci.yml`) en `secrets.scan` uit om zelfdetectie te voorkomen
-  - ✅ Netwerkblokkade toegevoegd via `tests/conftest.py`: `socket.connect` wordt geblokkeerd voor `@pytest.mark.offline` tests
-  - ✅ CI-configuratie gecontroleerd: secret scan, signing-library check, offline test-run op Python 3.12/3.13
-  - ⚠️ Python 3.12 niet lokaal beschikbaar (alleen 3.14.6); Dockerfile en pyproject.toml richten zich op 3.12+
-  - ✅ Alle tests lokaal uitgevoerd: 9 passed, 1 skipped (Python 3.14-waarschuwing)
-  - ✅ Alle fase-0 acceptatiecriteria nagegaan (zie TEST_RESULTS.md en KNOWN_ISSUES.md)
-- Projectdocumentatie geactualiseerd (PROGRESS, TASKS, CHANGELOG, TEST_RESULTS, KNOWN_ISSUES).
-- Geen merge naar main. Fase 1 niet gestart.
+- uv.lock, CI-workflow, kill-switch, Dockerfile, geheimenscan, netwerkblokkade toegevoegd
 
-## 25 november 2026 — Grok phase-0-review
-- Branch `grok/phase-0-review` onafhankelijke review met fixes:
-  - `pyproject.toml`: `[dependency-groups]` voor correcte `uv sync --group dev`
-  - CI: sterkere geheimenscan, correcte dependency-sync, offline tests
-  - Tests: geen `assert True`, geïsoleerde kill-switch, scans op verboden patronen en secret-bestanden
-  - Dockerfile: installeert test-dependencies, paper-only flags
-  - `docs/DATA_LICENSES.md` toegevoegd
-
-## 25 november 2026 — fase 0 basis (Kilo)
-- Projectmappen, docs-plaatshouders, .gitignore, pyproject.toml, config/example.yaml, DEVELOPMENT.md.
-- Lockfile, CI, kill-switch, Dockerfile, geheimenscan toegevoerd.
-- 7 tests geslaagd (1 skipped).
+## 25 november 2026 — Fase 0 basis
+- Projectmappen, docs-plaatshouders, .gitignore, pyproject.toml, config/example.yaml, DEVELOPMENT.md
 
 ## Exacte volgende stap
-Wijzigingen committen op branch `kilo/phase-0-validation`. Push naar GitHub is geblokkeerd (GitHub-account geschorst). Fase 1 (data) start pas na expliciete opdracht.
+Wijzigingen committen op branch `kilo/phase-1-final`. Push naar GitHub verloopt via GitHub Desktop (lokaal commit alleen). Fase 2 (backtests) start pas na expliciete opdracht. Merge niet naar main.

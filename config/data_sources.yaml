@@ -1,0 +1,47 @@
+# Databron configuratie voor CryptoNexusAI fase 1
+# Alle bronnen zijn openbaar en alleen-lezen. Geen API-sleutels vereist.
+
+sources:
+  binance_public:
+    name: Binance Public API
+    base_url: "https://api.binance.com/api/v3"
+    type: rest
+    auth_required: false
+    rate_limit_requests_per_minute: 1200
+    rate_limit_weight_per_minute: 1200
+    max_candles_per_request: 1000
+    supported_intervals: ["1m", "5m", "15m", "1h", "4h", "1d"]
+    notes: "Publieke klines endpoint. Rate limiting via x-mbx-used-weight headers."
+
+  coingecko_free:
+    name: CoinGecko Free API
+    base_url: "https://api.coingecko.com/api/v3"
+    type: rest
+    auth_required: false
+    rate_limit_requests_per_minute: 10
+    rate_limit_weight_per_minute: null
+    max_candles_per_request: null
+    supported_intervals: ["1h", "1d"]  # via OHLC endpoint
+    notes: "Gratis tier zonder API-sleutel. Geen volumedata beschikbaar (volume = 0)."
+
+assets:
+  - BTC
+  - ETH
+  - SOL
+  - DOGE
+
+default_symbols: [BTCUSDT, ETHUSDT, SOLUSDT, DOGEUSDT]
+default_intervals: ["1h", "1d"]
+
+freshness_max_age_seconds:
+  1m: 120
+  5m: 300
+  15m: 900
+  1h: 3600
+  4h: 14400
+  1d: 86400
+
+storage:
+  db_path: "data/cryptonexusai.db"
+  max_db_size_mb: 80
+  cache_ttl_seconds: 60
