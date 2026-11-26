@@ -230,10 +230,11 @@ class Store:
         return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
 
     def _enforce_storage_limit(self) -> None:
-        """Blokkeert inserts wanneer de database de limiet overschrijdt."""
-        if not self.db_path.exists():
-            return
-        size_mb = self.db_path.stat().st_size / (1024 * 1024)
+        """Blokkeert inserts wanneer de database de limiet overschrijdt.
+        
+        Gebruikt get_database_size_mb() wat WAL en SHM bestanden meerekent.
+        """
+        size_mb = self.get_database_size_mb()
         if size_mb > self.max_db_size_mb:
             raise StorageError(
                 f"Opslaglimiet overschreden: {size_mb:.2f} MB > {self.max_db_size_mb} MB",
@@ -399,6 +400,32 @@ class Store:
             raise StorageError(
                 f"Fout bij ophalen van laatste complete open_time: {exc}",
                 operation="get_latest_complete_open_time",
+            ) from exc
+        if row is None:
+            return None
+        return self._epoch_ms_to_utc(row["open_time"])
+
+    def get_latest_incomplete_open_time(
+        self, symbol: str, interval: Interval, source: DataSource
+    ) -> datetime | None:
+        """Haalt de open_time op van de laatste ONVOLLEDIGE candle (is_complete=0).
+        
+        Retourneert None als er geen incomplete candle is.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT open_time FROM ohlcv
+                WHERE symbol = ? AND interval = ? AND source = ? AND is_complete = 0
+                ORDER BY open_time DESC LIMIT 1
+                """,
+                (symbol, interval.value, source.value),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise StorageError(
+                f"Fout bij ophalen van laatste incomplete open_time: {exc}",
+                operation="get_latest_incomplete_open_time",
             ) from exc
         if row is None:
             return None

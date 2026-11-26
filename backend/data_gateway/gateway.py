@@ -586,6 +586,7 @@ class DataGateway:
         """Werkt data bij met alleen nieuwe candles sinds de laatste opslag.
 
         Gebruikt historische paginering bij langere onderbrekingen.
+        Haalt de laatste onafgesloten candle opnieuw op om deze te completeren.
         Geschikt voor automatische koersupdates (bijv. via scheduler).
         """
         self._check_kill_switch()
@@ -606,9 +607,21 @@ class DataGateway:
                 key = f"{symbol}:{interval.value}"
                 try:
                     latest = self.store.get_latest_open_time(symbol, interval, source)
-                    start_time = (
-                        latest + _interval_timedelta(interval) if latest else None
-                    )
+                    latest_complete = self.store.get_latest_complete_open_time(symbol, interval, source)
+                    
+                    # Check of er een incomplete candle is die opnieuw opgehaald moet worden
+                    has_incomplete = latest is not None and latest != latest_complete
+                    
+                    # Bepaal start_time voor fetch
+                    # Als er een incomplete candle is, fetch vanaf die candle (om hem te completeren)
+                    # Anders fetch vanaf na de laatste complete candle
+                    if has_incomplete:
+                        start_time = latest  # Incomplete candle opnieuw ophalen
+                    elif latest_complete is not None:
+                        start_time = latest_complete + _interval_timedelta(interval)
+                    else:
+                        start_time = None
+                    
                     # Bij langere onderbreking: gebruik paginering
                     if start_time is not None:
                         # Haal historische data op met paginering
@@ -626,10 +639,10 @@ class DataGateway:
                         candles = await self._fetch_from_source(
                             source, symbol, interval, limit=200
                         )
-                        # Filter: alleen candles na de laatste bekende
-                        if start_time is not None:
+                        # Filter: alleen candles na de laatste bekende complete candle
+                        if latest_complete is not None:
                             candles = [
-                                c for c in candles if c.open_time > latest  # type: ignore[operator]
+                                c for c in candles if c.open_time > latest_complete  # type: ignore[operator]
                             ]
                         if not candles:
                             results["symbols"][symbol][interval.value] = {
@@ -911,8 +924,11 @@ class DataGateway:
         self._scheduler_task = asyncio.create_task(_run_scheduler())
 
     async def stop_scheduler(self) -> None:
-        """Stop de achtergrond-scheduler taak."""
-        self._check_kill_switch()
+        """Stop de achtergrond-scheduler taak.
+        
+        Stoppen moet altijd mogelijk zijn, ook met actieve kill switch.
+        """
+        # Geen kill switch check - stoppen moet altijd mogelijk zijn
         self._scheduler_running = False
         if hasattr(self, "_scheduler_task") and self._scheduler_task is not None:
             self._scheduler_task.cancel()

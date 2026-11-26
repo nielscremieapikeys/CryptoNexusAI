@@ -808,5 +808,209 @@ def test_freshness_filters_on_closed_candles_only() -> None:
     asyncio.run(_test())
 
 
+# ------------------------------------------------------------------
+# FIX 1: stop_scheduler() en close() zonder kill-switch check
+# ------------------------------------------------------------------
+
+@pytest.mark.offline
+def test_stop_scheduler_without_kill_switch_check(tmp_path) -> None:
+    """stop_scheduler() moet werken ook met actieve kill switch.
+    
+    Stoppen en afsluiten moeten altijd mogelijk zijn.
+    """
+    from backend import kill_switch as ks
+    
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    
+    try:
+        gateway = DataGateway(store=Store(db_path=":memory:"))
+        
+        async def _test():
+            # Start scheduler EERST (zonder kill switch)
+            await gateway.start_scheduler(
+                symbols=["BTCUSDT"],
+                intervals=[Interval.ONE_HOUR],
+                interval_seconds=1,
+            )
+            
+            # Wacht even
+            await asyncio.sleep(0.1)
+            
+            # Activeer kill switch NA starten
+            activate_kill_switch()
+            
+            # stop_scheduler() moet werken ondanks kill switch
+            await gateway.stop_scheduler()
+            
+            # Scheduler moet gestopt zijn
+            assert gateway._scheduler_running is False
+            assert gateway._scheduler_task is None or gateway._scheduler_task.done()
+        
+        asyncio.run(_test())
+        
+    finally:
+        deactivate_kill_switch()
+        ks.KILL_SWITCH_FILE = orig
+
+
+@pytest.mark.offline
+def test_close_with_active_kill_switch(tmp_path) -> None:
+    """close() moet werken ook met actieve kill switch.
+    
+    Stoppen en afsluiten moeten altijd mogelijk zijn.
+    """
+    from backend import kill_switch as ks
+    
+    orig = ks.KILL_SWITCH_FILE
+    tmp_file = tmp_path / "kill.switch"
+    ks.KILL_SWITCH_FILE = tmp_file
+    
+    try:
+        gateway = DataGateway(store=Store(db_path=":memory:"))
+        
+        async def _test():
+            # Start scheduler EERST (zonder kill switch)
+            await gateway.start_scheduler(
+                symbols=["BTCUSDT"],
+                intervals=[Interval.ONE_HOUR],
+                interval_seconds=1,
+            )
+            
+            # Wacht even
+            await asyncio.sleep(0.1)
+            
+            # Activeer kill switch NA starten
+            activate_kill_switch()
+            
+            # close() moet werken ondanks kill switch
+            await gateway.close()
+            
+            # Scheduler moet gestopt zijn en client gesloten
+            assert gateway._scheduler_running is False
+            assert gateway._scheduler_task is None or gateway._scheduler_task.done()
+            assert gateway._client is None or gateway._client.is_closed
+        
+        asyncio.run(_test())
+        
+    finally:
+        deactivate_kill_switch()
+        ks.KILL_SWITCH_FILE = orig
+
+
+# ------------------------------------------------------------------
+# FIX 2: Store._enforce_storage_limit() gebruikt get_database_size_mb()
+# ------------------------------------------------------------------
+
+@pytest.mark.offline
+def test_enforce_storage_limit_includes_wal_shm(tmp_path) -> None:
+    """_enforce_storage_limit() moet get_database_size_mb() gebruiken inclusief WAL/SHM.
+    
+    Test dat een insert wordt geweigerd wanneer de totale opslaglimiet is bereikt.
+    """
+    db_path = tmp_path / "storage_limit.db"
+    # Zeer kleine limiet voor test
+    store = Store(db_path=str(db_path), max_db_size_mb=0.001)  # ~1 KB
+    
+    # Voeg data toe tot de limiet bereikt is
+    base_time = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    
+    # Eerste insert moet lukken (database is nog klein)
+    candle = _make_candle(base_time)
+    inserted = store.insert_ohlcv([candle])
+    assert inserted == 1
+    
+    # Forceer WAL checkpoint om WAL bestand te creëren
+    store._connect().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    
+    # Probeer meer data toe te voegen - moet geweigerd worden door limiet
+    # (de database met WAL is nu groter dan 0.001 MB)
+    many_candles = [
+        _make_candle(base_time + timedelta(hours=i)) 
+        for i in range(100)
+    ]
+    
+    with pytest.raises(StorageError, match="Opslaglimiet overschreden"):
+        store.insert_ohlcv(many_candles)
+    
+    store.close()
+
+
+# ------------------------------------------------------------------
+# FIX 3: update_incremental() haalt laatste incomplete candle opnieuw op
+# ------------------------------------------------------------------
+
+@pytest.mark.offline
+def test_update_incremental_refetches_incomplete_candle() -> None:
+    """update_incremental() moet de laatste incomplete candle opnieuw ophalen
+    zodra deze is afgesloten, zodat deze definitief wordt bijgewerkt.
+    """
+    store = Store(db_path=":memory:")
+    gateway = DataGateway(store=store)
+    
+    base_time = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+    
+    # Voeg 2 complete candles + 1 incomplete candle toe
+    complete_candles = [
+        _make_candle(base_time + timedelta(hours=i), complete=True)
+        for i in range(2)
+    ]
+    incomplete_candle = _make_candle(base_time + timedelta(hours=2), complete=False, close=Decimal("59100"))
+    
+    store.insert_ohlcv(complete_candles)
+    store.insert_ohlcv([incomplete_candle])
+    
+    # Controleer: er zijn 3 candles, laatste is incomplete
+    all_candles = store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+    assert len(all_candles) == 3
+    assert all_candles[-1].is_complete is False
+    assert all_candles[-1].close == Decimal("59100")
+    
+    # Simuleer fetch: de incomplete candle is nu gesloten met nieuwe waarden
+    # We mocken _fetch_binance_klines (laagste niveau) om de complete versie terug te geven
+    original_fetch = gateway._fetch_binance_klines
+    
+    async def mock_fetch_binance(symbol, interval, start_time=None, end_time=None, limit=1000):
+        # Geef candles terug: de incomplete candle (nu complete) + 2 nieuwe
+        return [
+            _make_candle(base_time + timedelta(hours=2), complete=True, close=Decimal("59250")),  # Nu complete
+            _make_candle(base_time + timedelta(hours=3), complete=True),
+            _make_candle(base_time + timedelta(hours=4), complete=True),
+        ]
+    
+    gateway._fetch_binance_klines = mock_fetch_binance
+    
+    try:
+        async def _test():
+            result = await gateway.update_incremental(
+                symbols=["BTCUSDT"],
+                intervals=[Interval.ONE_HOUR],
+                source=DataSource.BINANCE_PUBLIC,
+            )
+            
+            # Check resultaat
+            assert "BTCUSDT" in result["symbols"]
+            assert "1h" in result["symbols"]["BTCUSDT"]
+            sym_result = result["symbols"]["BTCUSDT"]["1h"]
+            assert "new_rows" in sym_result
+            # Moet nieuwe rijen hebben (de incomplete candle geüpdatet + 2 nieuwe)
+            assert sym_result["new_rows"] >= 1
+        
+        asyncio.run(_test())
+        
+        # Controleer: de incomplete candle moet nu complete zijn met nieuwe waarde
+        updated_candles = store.get_ohlcv("BTCUSDT", Interval.ONE_HOUR, DataSource.BINANCE_PUBLIC)
+        assert len(updated_candles) >= 3
+        # De candle om 14:00 (base_time + 2h) moet nu complete zijn
+        candle_at_14 = next((c for c in updated_candles if c.open_time == base_time + timedelta(hours=2)), None)
+        assert candle_at_14 is not None
+        assert candle_at_14.is_complete is True
+        assert candle_at_14.close == Decimal("59250")  # Nieuwe waarde
+        
+    finally:
+        gateway._fetch_binance_klines = original_fetch
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
